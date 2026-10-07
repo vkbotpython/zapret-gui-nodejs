@@ -30,10 +30,13 @@ variables:
 # ---------------------------------------------------------------- Windows ---
 build-win:
   stage: build
+  # One tag on purpose: a runner must carry ALL listed tags, so a single
+  # `windows` tag matches both the GitLab SaaS Windows fleet and any
+  # self-hosted Windows runner. If the job still stays pending, open the
+  # job page -> "Настройки CI" and check runner availability for this
+  # project/branch (shared runners enabled, allowed on protected branches).
   tags:
-    - shared-windows
     - windows
-    - windows-1809
   cache:
     key:
       files:
