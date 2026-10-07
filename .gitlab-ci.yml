@@ -1,0 +1,207 @@
+# GitLab CI mirror of .github/workflows/build.yml + release.yml
+#
+# - push to main / manual run (web) -> build installers, keep as job artifacts
+# - tags v*                         -> build both platforms, then create ONE
+#                                      GitLab Release with all files attached
+#
+# Platforms and file sets match GitHub exactly:
+#   Windows: dist/*.exe, dist/*.blockmap, dist/latest.yml (NSIS)
+#   Linux:   dist/*.deb, dist/*.rpm, dist/latest-linux.yml
+#
+# NOTE: build-win needs a Windows runner. On GitLab.com SaaS these are the
+# shared Windows runners (tags below); with a self-hosted runner adjust the
+# `tags:` list to match it. build-linux runs on any Docker-capable runner.
+
+workflow:
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+    - if: $CI_COMMIT_BRANCH == "main"
+    - if: $CI_PIPELINE_SOURCE == "web"
+
+stages:
+  - build
+  - publish
+
+variables:
+  npm_config_cache: "$CI_PROJECT_DIR/.npm"
+  ELECTRON_CACHE: "$CI_PROJECT_DIR/.cache/electron"
+  ELECTRON_BUILDER_CACHE: "$CI_PROJECT_DIR/.cache/electron-builder"
+
+# ---------------------------------------------------------------- Windows ---
+build-win:
+  stage: build
+  tags:
+    - shared-windows
+    - windows
+    - windows-1809
+  cache:
+    key:
+      files:
+        - package-lock.json
+      prefix: electron-win
+    paths:
+      - .npm/
+      - .cache/
+  before_script:
+    # GitLab Windows runners do not guarantee Node 24 — install LTS on demand.
+    - |
+      $nodeOk = $false
+      try {
+        $v = node --version
+        if ($v -match 'v(\d+)') { if ([int]$Matches[1] -ge 22) { $nodeOk = $true } }
+      } catch {}
+      if (-not $nodeOk) {
+        choco install nodejs-lts -y --no-progress
+        $env:Path = [System.Environment]::GetEnvironmentVariable('Path', 'Machine') + ';' + [System.Environment]::GetEnvironmentVariable('Path', 'User')
+      }
+      node --version
+      npm --version
+    - npm ci
+  script:
+    # Same gate as GitHub: winws.exe + WinDivert driver must be committed.
+    - |
+      if (-not (Test-Path 'bundled-assets/bin/winws.exe')) {
+        Write-Error 'bundled-assets/bin/winws.exe missing. Commit bundled-assets/ or add a step that downloads the upstream release ZIP.'
+        exit 1
+      }
+      if (-not (Test-Path 'bundled-assets/WinDivert64.sys') -and -not (Test-Path 'bundled-assets/bin/WinDivert64.sys')) {
+        Write-Error 'WinDivert64.sys missing under bundled-assets/bin/.'
+        exit 1
+      }
+      npm run generate:strategies
+      npm test
+      npm run lint
+    # Retried: packaging downloads external toolchain bits and occasionally
+    # hits transient HTTP 5xx.
+    - |
+      $attempt = 0
+      $maxAttempts = 3
+      while ($true) {
+        $attempt++
+        npm run build:win
+        if ($LASTEXITCODE -eq 0) { break }
+        if ($attempt -ge $maxAttempts) {
+          Write-Error "npm run build:win failed after $maxAttempts attempts."
+          exit 1
+        }
+        Write-Warning "Build attempt $attempt/$maxAttempts failed, retrying in 10s…"
+        Start-Sleep -Seconds 10
+      }
+  artifacts:
+    name: "zapret-gui-windows-$CI_COMMIT_SHORT_SHA"
+    expire_in: 2 weeks
+    paths:
+      - dist/*.exe
+      - dist/*.blockmap
+      - dist/latest.yml
+  timeout: 1h 15m
+
+# ----------------------------------------------------------------- Linux ---
+build-linux:
+  stage: build
+  image: node:24
+  cache:
+    key:
+      files:
+        - package-lock.json
+      prefix: electron-linux
+    paths:
+      - .npm/
+      - .cache/
+  before_script:
+    # electron-builder needs rpm tooling for the .rpm target and fakeroot
+    # for deterministic file ownership inside the .deb.
+    - apt-get update && apt-get install -y rpm fakeroot git
+    - node --version && npm --version
+    - npm ci
+  script:
+    - |
+      if [ ! -f 'bundled-assets/bin/nfqws' ]; then
+        echo 'bundled-assets/bin/nfqws missing. Commit bundled-assets/ or add a step that downloads the upstream release ZIP.' >&2
+        exit 1
+      fi
+      if [ ! -x 'bundled-assets/bin/nfqws' ]; then
+        echo 'bundled-assets/bin/nfqws lost its +x bit — fixing for this build (check .gitattributes / fileMode).' >&2
+        chmod +x bundled-assets/bin/nfqws
+      fi
+      if [ ! -f 'build/app-icon.png' ]; then
+        echo 'build/app-icon.png missing (referenced by electron-builder.yml linux.icon).' >&2
+        exit 1
+      fi
+      npm run generate:strategies
+      npm test
+      npm run lint
+    - |
+      attempt=0
+      maxAttempts=3
+      while true; do
+        attempt=$((attempt + 1))
+        if npm run build:linux; then break; fi
+        if [ "$attempt" -ge "$maxAttempts" ]; then
+          echo "npm run build:linux failed after $maxAttempts attempts." >&2
+          exit 1
+        fi
+        echo "Build attempt $attempt/$maxAttempts failed, retrying in 10s…"
+        sleep 10
+      done
+  artifacts:
+    name: "zapret-gui-linux-$CI_COMMIT_SHORT_SHA"
+    expire_in: 2 weeks
+    paths:
+      - dist/*.deb
+      - dist/*.rpm
+      - dist/latest-linux.yml
+  timeout: 1h 15m
+
+# ------------------------------------------------- Release (tags v* only) ---
+publish:
+  stage: publish
+  image:
+    name: registry.gitlab.com/gitlab-org/release-cli:latest
+    entrypoint: [""]
+  needs:
+    - job: build-win
+      artifacts: true
+    - job: build-linux
+      artifacts: true
+  variables:
+    # Full history so the changelog matches GitHub (git describe + git log).
+    GIT_DEPTH: "0"
+  before_script:
+    - apk add --no-cache git
+  rules:
+    - if: $CI_COMMIT_TAG =~ /^v/
+  script:
+    # Both build jobs land in dist/ (file names do not overlap); split by ext.
+    - mkdir -p release-assets/win release-assets/linux
+    - cp dist/*.exe dist/*.blockmap dist/latest.yml release-assets/win/
+    - cp dist/*.deb dist/*.rpm dist/latest-linux.yml release-assets/linux/
+    - |
+      prev=$(git describe --tags --abbrev=0 HEAD~1 2>/dev/null || git rev-list --max-parents=0 HEAD)
+      NOTES=$(git log "$prev..HEAD" --pretty=format:'- %s (%h)')
+      if [ -z "$NOTES" ]; then NOTES='- maintenance build'; fi
+      {
+        printf '## Zapret GUI %s\n\n### Changes\n\n%s\n\n### Install\n\n' "$CI_COMMIT_TAG" "$NOTES"
+        echo '- Windows: download `Zapret-GUI-Setup-*.exe` and run as Administrator.'
+        echo '- Linux (Debian/Ubuntu): `sudo apt install ./Zapret-GUI-*.deb`'
+        echo '- Linux (Fedora/RHEL): `sudo dnf install ./Zapret-GUI-*.rpm`'
+      } > release_notes.md
+      cat release_notes.md
+    # Attach every file to the Release via this job's own artifact URLs.
+    - |
+      BASE="$CI_PROJECT_URL/-/jobs/$CI_JOB_ID/artifacts/raw/release-assets"
+      ASSETS=""
+      for f in release-assets/win/* release-assets/linux/*; do
+        name=$(basename "$f")
+        dir=$(dirname "$f" | sed 's|release-assets/||')
+        ASSETS="$ASSETS --assets-link {\"name\":\"$name\",\"url\":\"$BASE/$dir/$name\"}"
+      done
+      DESCRIPTION=$(cat release_notes.md)
+      release-cli create --name "Zapret GUI $CI_COMMIT_TAG" --tag-name "$CI_COMMIT_TAG" --description "$DESCRIPTION" $ASSETS
+  artifacts:
+    name: "zapret-gui-release-$CI_COMMIT_TAG"
+    expire_in: never
+    paths:
+      - release-assets/
+      - release_notes.md
+  timeout: 20m
