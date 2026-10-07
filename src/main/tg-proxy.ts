@@ -421,28 +421,34 @@ export function buildCryptoCtx(clientPrekeyIv: Buffer, secret: Buffer, relayInit
 // ---------------------------------------------------------------------------
 
 /**
- * Splits relay-side ciphertext into transport packets by decrypting the
- * keystream on the fly (mirrors `MsgSplitter`; buffered across chunk
- * boundaries so packets split across TCP segments survive).
+ * Splits relay-side ciphertext into transport packets using the already
+ * decrypted plaintext for framing (mirrors upstream `MsgSplitter`; buffered
+ * across chunk boundaries so packets split across TCP segments survive).
+ *
+ * The plaintext comes from the bridge (`cltDec`) — the splitter itself no
+ * longer runs a duplicate AES-CTR stream.
  */
 export class MsgSplitter {
-  private dec: AesCtr
   private proto: number
   private cipherBuf: Buffer = Buffer.alloc(0)
   private plainBuf: Buffer = Buffer.alloc(0)
   private disabled = false
 
-  constructor(relayInit: Buffer, protoInt: number) {
-    this.dec = new AesCtr(Buffer.from(relayInit.subarray(8, 40)), Buffer.from(relayInit.subarray(40, 56)))
-    this.dec.update(Buffer.from(ZERO_64))
+  constructor(protoInt: number) {
     this.proto = protoInt
   }
 
-  split(chunk: Buffer): Buffer[] {
+  split(chunk: Buffer, plain: Buffer): Buffer[] {
     if (chunk.length === 0) return []
-    if (this.disabled) return [Buffer.from(chunk)]
+    if (this.disabled) return [chunk]
+    // CTR preserves length — a mismatch means caller error; fall back to
+    // passthrough rather than corrupting frame boundaries.
+    if (plain.length !== chunk.length) {
+      this.disabled = true
+      return [chunk]
+    }
     this.cipherBuf = Buffer.concat([this.cipherBuf, chunk])
-    this.plainBuf = Buffer.concat([this.plainBuf, this.dec.update(Buffer.from(chunk))])
+    this.plainBuf = Buffer.concat([this.plainBuf, plain])
     const parts: Buffer[] = []
     let offset = 0
     const total = this.cipherBuf.length
@@ -450,12 +456,16 @@ export class MsgSplitter {
       const packetLen = this.nextPacketLen(offset, total - offset)
       if (packetLen === null) break
       if (packetLen <= 0) {
-        parts.push(Buffer.from(this.cipherBuf.subarray(offset)))
+        parts.push(offset === 0 ? this.cipherBuf : Buffer.from(this.cipherBuf.subarray(offset)))
         offset = total
         this.disabled = true
         break
       }
-      parts.push(Buffer.from(this.cipherBuf.subarray(offset, offset + packetLen)))
+      if (offset === 0 && packetLen === total) {
+        parts.push(this.cipherBuf)
+      } else {
+        parts.push(Buffer.from(this.cipherBuf.subarray(offset, offset + packetLen)))
+      }
       offset += packetLen
     }
     if (offset > 0) {
@@ -537,13 +547,91 @@ export class WsConnectTimeout extends Error {
   }
 }
 
-function xorMask(data: Buffer, mask: Buffer): Buffer {
-  const out = Buffer.alloc(data.length)
-  for (let i = 0; i < data.length; i++) out[i] = data[i] ^ mask[i & 3]
+/**
+ * Endpoint error that the native client must receive, not just EOF
+ * (mirrors upstream `_MTProtoTransportError` in `cf_h2.py` v1.11.1).
+ * Without delivering the `-code`, Telegram stalls instead of retrying
+ * and media loading never resumes.
+ */
+export class MtprotoTransportError extends Error {
+  constructor(
+    public readonly code: number,
+    public readonly source: string
+  ) {
+    super(`${code} (${source})`)
+    this.name = 'MtprotoTransportError'
+  }
+}
+
+/** HTTP statuses that map to MTProto transport errors (upstream: 403/404/429/444). Pure. */
+const TRANSPORT_HTTP_STATUSES = new Set([403, 404, 429, 444])
+
+export function isTransportHttpStatus(status: number): boolean {
+  return TRANSPORT_HTTP_STATUSES.has(status)
+}
+
+/** Extract `-status` from a WS handshake failure, or null. Pure. */
+export function transportCodeFromHandshake(e: unknown): number | null {
+  if (e instanceof WsHandshakeError && TRANSPORT_HTTP_STATUSES.has(e.statusCode)) {
+    return -e.statusCode
+  }
+  return null
+}
+
+/**
+ * Frame a raw MTProto body for the native client (mirrors `_encode_reply`).
+ * Abridged: 1- or 4-byte length prefix; intermediate/padded: 4-byte LE
+ * length + body (+ random 0-3 pad bytes for `padded-intermediate`). Pure.
+ */
+export function encodeReply(body: Buffer, protoTag: Buffer): Buffer {
+  if (body.length === 0 || body.length % 4 !== 0) {
+    throw new Error(`invalid MTProto response length: ${body.length}`)
+  }
+  if (protoTag.equals(PROTO_TAG_ABRIDGED)) {
+    const words = body.length / 4
+    if (words < 0x7f) return Buffer.concat([Buffer.from([words]), body])
+    const head = Buffer.alloc(4)
+    head[0] = 0x7f
+    head.writeUIntLE(words, 1, 3)
+    return Buffer.concat([head, body])
+  }
+  if (!protoTag.equals(PROTO_TAG_INTERMEDIATE) && !protoTag.equals(PROTO_TAG_SECURE)) {
+    throw new Error('unknown proto tag for reply framing')
+  }
+  const padding = protoTag.equals(PROTO_TAG_SECURE) ? crypto.randomBytes(crypto.randomInt(0, 4)) : Buffer.alloc(0)
+  const head = Buffer.alloc(4)
+  head.writeUInt32LE(body.length + padding.length, 0)
+  return Buffer.concat([head, body, padding])
+}
+
+/** Encode a transport error (`-403/-404/...`) for the native client. Pure. */
+export function encodeTransportError(code: number, protoTag: Buffer): Buffer {
+  if (!Number.isInteger(code) || code >= 0) throw new Error(`transport error code must be negative, got ${code}`)
+  const body = Buffer.alloc(4)
+  body.writeInt32LE(code, 0)
+  return encodeReply(body, protoTag)
+}
+
+/** WS masking (mirrors `_xor_mask`): 32-bit fast path for large frames. Pure. */
+export function xorMask(data: Buffer, mask: Buffer): Buffer {
+  const n = data.length
+  if (n === 0) return Buffer.alloc(0)
+  const out = Buffer.allocUnsafe(n)
+  if (n >= 512 && mask.length >= 4) {
+    const maskWord = mask.readUInt32LE(0)
+    const end = n & ~3
+    let i = 0
+    for (; i < end; i += 4) {
+      out.writeUInt32LE((data.readUInt32LE(i) ^ maskWord) >>> 0, i)
+    }
+    for (; i < n; i++) out[i] = data[i] ^ mask[i & 3]
+    return out
+  }
+  for (let i = 0; i < n; i++) out[i] = data[i] ^ mask[i & 3]
   return out
 }
 
-function buildWsFrame(opcode: number, data: Buffer, mask: boolean): Buffer {
+export function buildWsFrame(opcode: number, data: Buffer, mask: boolean): Buffer {
   const len = data.length
   const first = 0x80 | opcode
   let header: Buffer
@@ -2144,16 +2232,18 @@ async function pumpTcpToWs(client: BridgeSocket, ws: RawWebSocket, ctx: CryptoCt
   const done = new Promise<string | null>((resolve) => {
     const onData = (chunk: Buffer): void => {
       counters.bytesUp += chunk.length
+      let plain: Buffer
       let out: Buffer
       try {
-        out = ctx.tgEnc.update(Buffer.from(ctx.cltDec.update(Buffer.from(chunk))))
+        plain = ctx.cltDec.update(chunk)
+        out = ctx.tgEnc.update(plain)
       } catch (e) {
         failure = `crypto: ${e instanceof Error ? e.message : String(e)}`
         client.removeListener('data', onData)
         resolve(failure)
         return
       }
-      const parts = splitter ? splitter.split(out) : [out]
+      const parts = splitter ? splitter.split(out, plain) : [out]
       if (parts.length === 0) return
       chain = chain
         .then(() => (parts.length > 1 ? ws.sendBatch(parts) : ws.send(parts[0])))
@@ -2356,7 +2446,78 @@ function connectTcp(host: string, port: number, timeoutMs: number, highWaterMark
   })
 }
 
-async function cfProxyFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoCtx, splitter: MsgSplitter | null, label: string, dc: number, isMedia: boolean, teardown: () => void): Promise<boolean> {
+/**
+ * Deliver an MTProto transport error (`-403/-404/...`) to the native
+ * client so it retries instead of stalling (WS analogue of upstream
+ * `bridge_h2` reporting `channel.transport_error`). Best effort, never
+ * throws. Transport errors intentionally skip all cooldowns/blacklists —
+ * like upstream `lane.failed_until` staying `0`.
+ */
+async function sendTransportErrorToNative(
+  io: BridgeSocket,
+  ctx: CryptoCtx,
+  protoTag: Buffer,
+  code: number,
+  label: string
+): Promise<void> {
+  let enc: Buffer
+  try {
+    enc = ctx.cltEnc.update(encodeTransportError(code, protoTag))
+  } catch (e) {
+    warn('tg-proxy', `[${label}] cannot frame transport error ${code}: ${e instanceof Error ? e.message : String(e)}`.slice(0, 200))
+    return
+  }
+  counters.bytesDown += enc.length
+  warn('tg-proxy', `[${label}] reporting MTProto transport error=${code} to client`)
+  try {
+    const wrote = io.write(enc)
+    // FakeTlsSession has no kernel drain signal — its write() already
+    // queued TLS records; only plain sockets may need a drain wait.
+    if (wrote !== false || io.destroyed) return
+    if (typeof (io as unknown as { writableLength?: unknown }).writableLength !== 'number') return
+    await new Promise<void>((resolve) => {
+      const timer = setTimeout(() => {
+        cleanup()
+        resolve()
+      }, 800)
+      timer.unref?.()
+      const done = (): void => {
+        cleanup()
+        resolve()
+      }
+      const cleanup = (): void => {
+        clearTimeout(timer)
+        try {
+          io.removeListener('drain', done)
+        } catch {
+          /* ignore */
+        }
+        try {
+          io.removeListener('close', done)
+        } catch {
+          /* ignore */
+        }
+        try {
+          io.removeListener('error', done)
+        } catch {
+          /* ignore */
+        }
+      }
+      try {
+        io.once('drain', done)
+        io.once('close', done)
+        io.once('error', done)
+      } catch {
+        cleanup()
+        resolve()
+      }
+    })
+  } catch {
+    /* best effort */
+  }
+}
+
+async function cfProxyFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoCtx, splitter: MsgSplitter | null, label: string, dc: number, isMedia: boolean, teardown: () => void, transport?: { code: number | null }): Promise<boolean> {
   const mediaTag = isMedia ? ' media' : ''
   // Mirrors upstream `secure=not proxy_config.disable_secure` (`--no-secure`
   // uses plain port 80 for CF-proxy connections).
@@ -2375,6 +2536,13 @@ async function cfProxyFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoC
       await bridgeWs(io, ws, ctx, splitter, label, dc, isMedia, teardown).catch(() => undefined)
       return true
     } catch (e) {
+      const tcode = transportCodeFromHandshake(e)
+      if (tcode !== null) {
+        if (transport) transport.code = tcode
+        counters.wsErrors += 1
+        warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF proxy transport error=${tcode} (no cooldown)`.slice(0, 300))
+        continue
+      }
       warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF proxy failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
     }
   }
@@ -2395,7 +2563,8 @@ async function cfWorkerFallback(
   isMedia: boolean,
   fallbackDst: string,
   teardown: () => void,
-  isTestDc: boolean
+  isTestDc: boolean,
+  transport?: { code: number | null }
 ): Promise<boolean> {
   const mediaTag = isMedia ? ' media' : ''
   if (activeWorkerDomains.length === 0) return false
@@ -2422,6 +2591,13 @@ async function cfWorkerFallback(
       await bridgeWs(io, ws, ctx, null, label, dc, isMedia, teardown).catch(() => undefined)
       return true
     } catch (e) {
+      const tcode = transportCodeFromHandshake(e)
+      if (tcode !== null) {
+        if (transport) transport.code = tcode
+        counters.wsErrors += 1
+        warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF worker transport error=${tcode} (no cooldown)`.slice(0, 300))
+        continue
+      }
       warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF worker failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
     }
   }
@@ -2454,16 +2630,17 @@ async function doFallback(
   label: string,
   dc: number,
   isTestDc: boolean,
-  isMedia: boolean
+  isMedia: boolean,
+  transport?: { code: number | null }
 ): Promise<boolean> {
   const teardown = (): void => destroyClient(client)
   const ipTable = isTestDc ? TG_PROXY_DC_TEST_IPS : TG_PROXY_DC_FALLBACK_IPS
   const dst = ipTable[dc]
   if (activeWorkerDomains.length > 0 && dst) {
-    if (await cfWorkerFallback(io, relayInit, ctx, label, dc, isMedia, dst, teardown, isTestDc)) return true
+    if (await cfWorkerFallback(io, relayInit, ctx, label, dc, isMedia, dst, teardown, isTestDc, transport)) return true
   }
   if (cfEnabled && !isTestDc) {
-    if (await cfProxyFallback(io, relayInit, ctx, splitter, label, dc, isMedia, teardown)) return true
+    if (await cfProxyFallback(io, relayInit, ctx, splitter, label, dc, isMedia, teardown, transport)) return true
   }
   if (dst) {
     if (await tcpFallback(io, relayInit, ctx, label, dc, isMedia, dst, teardown)) return true
@@ -2590,6 +2767,7 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
     const wsPath = isTestDc ? TG_PROXY_WS_PATH_TEST : TG_PROXY_WS_PATH
     const now = Date.now()
     let ws: RawWebSocket | null = null
+    let directTransportCode: number | null = null
 
     // Unknown DC, blacklisted WS or a cooling-down IP → straight to fallback.
     if (target === undefined) {
@@ -2611,6 +2789,7 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
       let failedRedirect = false
       let timedOut = false
       let allRedirects = true
+      let sawNonTransportFailure = false
       if (!isTestDc) {
         for (const domain of domains) {
           info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> wss://${domain}${wsPath} via ${target}`)
@@ -2619,6 +2798,13 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
             allRedirects = false
             break
           } catch (e) {
+            const tcode = transportCodeFromHandshake(e)
+            if (tcode !== null) {
+              directTransportCode = tcode
+              counters.wsErrors += 1
+              warn('tg-proxy', `[${label}] DC${dc}${mediaTag} WS transport error=${tcode} (no cooldown)`.slice(0, 300))
+              continue
+            }
             if (e instanceof WsHandshakeError && e.isRedirect) {
               counters.wsErrors += 1
               failedRedirect = true
@@ -2628,10 +2814,12 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
             if (e instanceof WsConnectTimeout) {
               counters.wsErrors += 1
               timedOut = true
+              sawNonTransportFailure = true
               warn('tg-proxy', `[${label}] DC${dc}${mediaTag} WS connect timed out via ${target}`)
               break
             }
             counters.wsErrors += 1
+            sawNonTransportFailure = true
             allRedirects = false
             warn('tg-proxy', `[${label}] DC${dc}${mediaTag} WS connect failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
           }
@@ -2641,14 +2829,18 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
         ws = null
       }
       if (ws === null && !isTestDc) {
-        if (timedOut && target) {
+        const transportOnly = directTransportCode !== null && !sawNonTransportFailure && !timedOut && !failedRedirect
+        if (transportOnly) {
+          // Mirror upstream: transport errors never cool down the route —
+          // the `-code` below lets the client retry instead of stalling.
+          info('tg-proxy', `[${label}] DC${dc}${mediaTag} WS transport-only failure, no cooldown`)
+        } else if (timedOut && target) {
           ipFailUntil.set(target, now + IP_FAIL_COOLDOWN_MS)
           info('tg-proxy', `[${label}] DC${dc}${mediaTag} WS to ${target} timed out, cooldown 3600s`)
-        }
-        if (failedRedirect && allRedirects) {
+        } else if (failedRedirect && allRedirects) {
           wsBlacklist.add(dcKey)
           warn('tg-proxy', `[${label}] DC${dc}${mediaTag} blacklisted for WS (all redirects)`)
-        } else {
+        } else if (sawNonTransportFailure || failedRedirect) {
           dcFailUntil.set(dcKey, now + DC_FAIL_COOLDOWN_MS)
           info('tg-proxy', `[${label}] DC${dc}${mediaTag} WS failed, cooldown 60s`)
         }
@@ -2660,12 +2852,20 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
     if (ws === null) {
       let splitter: MsgSplitter | null = null
       try {
-        splitter = new MsgSplitter(relayInit, protoInt)
+        splitter = new MsgSplitter(protoInt)
       } catch {
         splitter = null
       }
-      const ok = await doFallback(io, client, relayInit, ctx, splitter, label, dc, isTestDc, parsed.isMedia)
+      const fallbackTransport: { code: number | null } = { code: null }
+      const ok = await doFallback(io, client, relayInit, ctx, splitter, label, dc, isTestDc, parsed.isMedia, fallbackTransport)
       if (!ok) {
+        // WS analogue of upstream v1.11.1: deliver the endpoint `-code`
+        // so media loading continues instead of stalling on EOF.
+        const reportCode = fallbackTransport.code ?? directTransportCode
+        if (reportCode !== null) {
+          await sendTransportErrorToNative(io, ctx, parsed.protoTag, reportCode, label)
+          return
+        }
         warn('tg-proxy', `[${label}] DC${dc}${mediaTag} no fallback available`)
         return
       }
@@ -2678,7 +2878,7 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
     if (target) wsPool.scheduleRefill(dc, parsed.isMedia, target, wsDomains(dc, parsed.isMedia))
     let splitter: MsgSplitter | null = null
     try {
-      splitter = new MsgSplitter(relayInit, protoInt)
+      splitter = new MsgSplitter(protoInt)
     } catch {
       splitter = null
     }

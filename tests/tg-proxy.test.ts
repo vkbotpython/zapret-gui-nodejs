@@ -10,15 +10,20 @@ import {
   buildCryptoCtx,
   buildServerHello,
   buildTgLink,
+  buildWsFrame,
   decodeCfDomain,
   defaultCfProxyDomains,
+  encodeReply,
+  encodeTransportError,
   generateRelayInit,
   generateTgSecret,
   getTgProxyStats,
   getTgProxyStatus,
   isTgProxyRunning,
+  isTransportHttpStatus,
   isValidDomain,
   isValidTgSecret,
+  MtprotoTransportError,
   normalizeDcIpEntries,
   normalizeDomainEntries,
   normalizeOptionalDomain,
@@ -33,10 +38,13 @@ import {
   startTgProxy,
   stopTgProxy,
   tgStartOptsFromSettings,
+  transportCodeFromHandshake,
   tryHandshake,
   verifyClientHello,
   wrapTlsRecords,
-  wsDomains
+  wsDomains,
+  WsHandshakeError,
+  xorMask
 } from '../src/main/tg-proxy'
 import { getTrayLabels, tgProxyActionsState, tgStatusLabel, trayTooltip } from '../src/main/tray'
 import { TG_PROXY_DC_FALLBACK_IPS } from '../src/shared/constants'
@@ -201,11 +209,51 @@ describe('generateRelayInit + buildCryptoCtx', () => {
   })
 })
 
-describe('MsgSplitter', () => {
+describe('MsgSplitter (no duplicate AES — plain comes from the bridge)', () => {
   function relayCipher(relay: Buffer): AesCtr {
     const c = new AesCtr(relay.subarray(8, 40), relay.subarray(40, 56))
     c.update(Buffer.alloc(64, 0))
     return c
+  }
+
+  function frameAbridged(payload: Buffer): Buffer {
+    const words = payload.length / 4
+    if (words < 0x7f) return Buffer.concat([Buffer.from([words]), payload])
+    const head = Buffer.alloc(4)
+    head[0] = 0x7f
+    head.writeUIntLE(words, 1, 3)
+    return Buffer.concat([head, payload])
+  }
+
+  function frameIntermediate(payload: Buffer): Buffer {
+    const head = Buffer.alloc(4)
+    head.writeUInt32LE(payload.length, 0)
+    return Buffer.concat([head, payload])
+  }
+
+  function splitStream(proto: number, packets: Buffer[], chunkSizes?: number[]): { stream: Buffer; parts: Buffer[]; splitter: MsgSplitter } {
+    const relay = generateRelayInit(Buffer.from([0xef, 0xef, 0xef, 0xef]), 2)
+    const splitter = new MsgSplitter(proto)
+    const cipher = relayCipher(relay)
+    const plain = Buffer.concat(packets)
+    const stream = cipher.update(plain)
+    let chunks: Buffer[] = [stream]
+    if (chunkSizes) {
+      chunks = []
+      let off = 0
+      for (const size of chunkSizes) {
+        chunks.push(stream.subarray(off, off + size))
+        off += size
+      }
+      if (off < stream.length) chunks.push(stream.subarray(off))
+    }
+    const parts: Buffer[] = []
+    let off = 0
+    for (const chunk of chunks) {
+      parts.push(...splitter.split(Buffer.from(chunk), plain.subarray(off, off + chunk.length)))
+      off += chunk.length
+    }
+    return { stream, parts, splitter }
   }
 
   it('splits abridged packets, even across chunk boundaries', () => {
@@ -215,12 +263,14 @@ describe('MsgSplitter', () => {
     const plain = Buffer.concat([Buffer.from([0x02]), crypto.randomBytes(8)])
     const wire = cipher.update(plain)
     expect(wire.length).toBe(9)
-    const s1 = new MsgSplitter(relay, 0xefefefef)
-    expect(s1.split(wire)).toEqual([wire])
+    const s1 = new MsgSplitter(0xefefefef)
+    expect(s1.split(wire, plain)).toEqual([wire])
     // Same packet delivered in two TCP chunks.
-    const s2 = new MsgSplitter(relay, 0xefefefef)
-    expect(s2.split(wire.subarray(0, 5))).toEqual([])
-    expect(s2.split(wire.subarray(5))).toEqual([wire])
+    const cipher2 = relayCipher(relay)
+    void cipher2
+    const s2 = new MsgSplitter(0xefefefef)
+    expect(s2.split(wire.subarray(0, 5), plain.subarray(0, 5))).toEqual([])
+    expect(s2.split(wire.subarray(5), plain.subarray(5))).toEqual([wire])
   })
 
   it('splits intermediate packets with a 4-byte length prefix', () => {
@@ -228,17 +278,184 @@ describe('MsgSplitter', () => {
     const cipher = relayCipher(relay)
     const plain = Buffer.concat([Buffer.from([0x08, 0x00, 0x00, 0x00]), crypto.randomBytes(8)])
     const wire = cipher.update(plain)
-    const s = new MsgSplitter(relay, 0xeeeeeeee)
-    expect(s.split(wire)).toEqual([wire])
+    const s = new MsgSplitter(0xeeeeeeee)
+    expect(s.split(wire, plain)).toEqual([wire])
   })
 
   it('flushes incomplete tails', () => {
-    const relay = generateRelayInit(Buffer.from([0xef, 0xef, 0xef, 0xef]), 2)
-    const s = new MsgSplitter(relay, 0xefefefef)
+    const s = new MsgSplitter(0xefefefef)
     const tail = Buffer.from([1, 2, 3])
     // 0x01 claims a 4-byte payload but only 3 bytes arrive → buffered.
-    expect(s.split(tail)).toEqual([])
+    expect(s.split(tail, tail)).toEqual([])
     expect(s.flush()).toEqual([tail])
+  })
+
+  it('returns nothing for empty chunks and disables on zero-length packets', () => {
+    const s = new MsgSplitter(0xeeeeeeee)
+    expect(s.split(Buffer.alloc(0), Buffer.alloc(0))).toEqual([])
+    const plain = Buffer.concat([Buffer.from([0, 0, 0, 0]), Buffer.from('tail')])
+    const relay = generateRelayInit(Buffer.from([0xee, 0xee, 0xee, 0xee]), 2)
+    const wire = relayCipher(relay).update(plain)
+    expect(s.split(wire, plain)).toEqual([wire])
+    expect(s.split(Buffer.from('raw'), Buffer.from('raw'))).toEqual([Buffer.from('raw')])
+  })
+
+  it('splits multi-packet streams and preserves framing across arbitrary chunking', () => {
+    const packets = [frameAbridged(crypto.randomBytes(4)), frameAbridged(crypto.randomBytes(16)), frameAbridged(crypto.randomBytes(40))]
+    const { stream, parts } = splitStream(0xefefefef, packets)
+    expect(parts.length).toBe(3)
+    expect(Buffer.concat(parts)).toEqual(stream)
+    expect(parts.map((p) => p.length)).toEqual([5, 17, 41])
+
+    const ipackets = Array.from({ length: 8 }, (_, i) => frameIntermediate(Buffer.alloc(16, i)))
+    const chunked = splitStream(0xeeeeeeee, ipackets, [7, 3, 50, 11])
+    expect(Buffer.concat(chunked.parts)).toEqual(chunked.stream)
+    expect(chunked.parts.length).toBe(8)
+  })
+
+  it('keeps extended/quick-ack headers split across TCP segments', () => {
+    for (const [proto, frame] of [
+      [0xefefefef, frameAbridged],
+      [0xeeeeeeee, frameIntermediate],
+      [0xdddddddd, frameIntermediate]
+    ] as Array<[number, (p: Buffer) => Buffer]>) {
+      for (const size of [16, 512, 65536]) {
+        const packet = Buffer.from(frame(crypto.randomBytes(size)))
+        if (proto === 0xefefefef) packet[0] |= 0x80
+        else packet[3] |= 0x80
+        const second = frame(crypto.randomBytes(8))
+        for (const headerSplit of [1, 2, 3]) {
+          const { stream, parts } = splitStream(proto, [packet, second], [headerSplit, 1, 11, size - 8])
+          expect(parts).toEqual([stream.subarray(0, packet.length), stream.subarray(packet.length)])
+        }
+      }
+    }
+  })
+
+  it('round-trips re-encryption: decrypted parts decode back to packets', () => {
+    for (const [proto, frame] of [
+      [0xefefefef, frameAbridged],
+      [0xeeeeeeee, frameIntermediate],
+      [0xdddddddd, frameIntermediate]
+    ] as Array<[number, (p: Buffer) => Buffer]>) {
+      const packets = [frame(Buffer.alloc(8, 0x61)), frame(Buffer.alloc(16, 0x62)), frame(crypto.randomBytes(1024)), frame(crypto.randomBytes(32))]
+      const relay = generateRelayInit(Buffer.from([0xee, 0xee, 0xee, 0xee]), 2)
+      const enc = relayCipher(relay)
+      const dec = relayCipher(relay)
+      const plain = Buffer.concat(packets)
+      const wire = enc.update(plain)
+      const splitter = new MsgSplitter(proto)
+      const parts = splitter.split(wire, plain)
+      expect(parts.length).toBe(packets.length)
+      expect(parts.map((p) => dec.update(Buffer.from(p)))).toEqual(packets)
+      // Incomplete tail stays buffered until flush (upstream WsReencryptTest).
+      const tailPlain = frame(crypto.randomBytes(32)).subarray(0, 7)
+      const tailWire = relayCipher(relay).update(tailPlain)
+      void tailWire
+      const s2Relay = generateRelayInit(Buffer.from([0xee, 0xee, 0xee, 0xee]), 2)
+      const s2Enc = relayCipher(s2Relay)
+      const fullPlain = Buffer.concat([...packets, tailPlain])
+      const fullWire = s2Enc.update(fullPlain)
+      const s2 = new MsgSplitter(proto)
+      const headEnd = fullWire.length - tailWire.length
+      const headParts = s2.split(fullWire.subarray(0, headEnd), fullPlain.subarray(0, headEnd))
+      expect(headParts.length).toBe(packets.length)
+      expect(s2.split(fullWire.subarray(headEnd), fullPlain.subarray(headEnd))).toEqual([])
+      expect(s2.flush()).toEqual([fullWire.subarray(headEnd)])
+    }
+  })
+})
+
+describe('xorMask / buildWsFrame (raw_websocket parity)', () => {
+  it('matches byte-wise XOR at fast-path and frame boundaries', () => {
+    for (const length of [0, 1, 2, 3, 4, 5, 125, 126, 127, 255, 511, 512, 513, 514, 515, 16384, 65535, 65536, 65537]) {
+      const data = Buffer.from(Array.from({ length }, (_, i) => i & 0xff))
+      for (const mask of [Buffer.alloc(4, 0), Buffer.alloc(4, 0xff), Buffer.from([0x01, 0x7f, 0x80, 0xff])]) {
+        const expected = Buffer.from(data.map((value, index) => value ^ mask[index % 4]))
+        expect(xorMask(Buffer.from(data), mask)).toEqual(expected)
+      }
+    }
+  })
+
+  it('round-trips and handles empty payloads', () => {
+    const data = Buffer.from(Array.from({ length: 768 }, (_, i) => i & 0xff))
+    const mask = Buffer.from([0x01, 0x02, 0x03, 0x04])
+    expect(xorMask(xorMask(data, mask), mask)).toEqual(data)
+    expect(xorMask(Buffer.alloc(0), mask)).toEqual(Buffer.alloc(0))
+  })
+
+  it('encodes masked frames across all length encodings', () => {
+    const mask = Buffer.from([0x01, 0x7f, 0x80, 0xff])
+    const origRandomBytes = crypto.randomBytes
+    try {
+      ;(crypto as unknown as { randomBytes: (n: number) => Buffer }).randomBytes = (() => Buffer.from(mask)) as typeof crypto.randomBytes
+      for (const length of [1, 125, 126, 511, 512, 513, 65535, 65536]) {
+        const payload = Buffer.from(Array.from({ length }, (_, i) => i & 0xff))
+        const frame = buildWsFrame(0x2, payload, true)
+        let header: Buffer
+        if (length < 126) header = Buffer.from([0x82, 0x80 | length])
+        else if (length < 65536) header = Buffer.concat([Buffer.from([0x82, 0xfe]), Buffer.from([(length >> 8) & 0xff, length & 0xff])])
+        else header = Buffer.concat([Buffer.from([0x82, 0xff]), Buffer.alloc(8)])
+        if (length >= 65536) header.writeBigUInt64BE(BigInt(length), 2)
+        const masked = Buffer.from(payload.map((value, index) => value ^ mask[index % 4]))
+        expect(frame).toEqual(Buffer.concat([header, mask, masked]))
+      }
+    } finally {
+      ;(crypto as unknown as { randomBytes: (n: number) => Buffer }).randomBytes = origRandomBytes
+    }
+  })
+})
+
+describe('MTProto transport errors (v1.11.1 404-analogue for WS)', () => {
+  const ABRIDGED = Buffer.from([0xef, 0xef, 0xef, 0xef])
+  const INTERMEDIATE = Buffer.from([0xee, 0xee, 0xee, 0xee])
+  const PADDED = Buffer.from([0xdd, 0xdd, 0xdd, 0xdd])
+
+  it('classifies only 403/404/429/444 as transport statuses', () => {
+    for (const s of [403, 404, 429, 444]) expect(isTransportHttpStatus(s)).toBe(true)
+    for (const s of [200, 101, 301, 302, 500, 503]) expect(isTransportHttpStatus(s)).toBe(false)
+    expect(new MtprotoTransportError(-404, 'HTTP 404').code).toBe(-404)
+  })
+
+  it('extracts -code from handshake failures', () => {
+    expect(transportCodeFromHandshake(new WsHandshakeError(404, 'HTTP/1.1 404 Not Found'))).toBe(-404)
+    expect(transportCodeFromHandshake(new WsHandshakeError(429, 'x'))).toBe(-429)
+    expect(transportCodeFromHandshake(new WsHandshakeError(302, 'x', {}, 'https://x'))).toBeNull()
+    expect(transportCodeFromHandshake(new WsHandshakeError(503, 'x'))).toBeNull()
+    expect(transportCodeFromHandshake(new Error('boom'))).toBeNull()
+  })
+
+  it('frames -404 per proto tag like _encode_reply', () => {
+    const err = Buffer.alloc(4)
+    err.writeInt32LE(-404, 0)
+    // Abridged: 1-byte prefix (words=1) + 4-byte body.
+    expect(encodeTransportError(-404, ABRIDGED)).toEqual(Buffer.concat([Buffer.from([0x01]), err]))
+    // Intermediate: 4-byte LE length + body, no padding.
+    const inter = encodeTransportError(-404, INTERMEDIATE)
+    expect(inter.length).toBe(8)
+    expect(inter.readUInt32LE(0)).toBe(4)
+    expect(inter.subarray(4)).toEqual(err)
+    // Padded-intermediate: length covers random 0-3 pad bytes.
+    for (let i = 0; i < 8; i++) {
+      const padded = encodeTransportError(-404, PADDED)
+      const len = padded.readUInt32LE(0)
+      expect(len).toBeGreaterThanOrEqual(4)
+      expect(len).toBeLessThanOrEqual(7)
+      expect(padded.length).toBe(4 + len)
+      expect(padded.subarray(4, 8)).toEqual(err)
+    }
+    expect(() => encodeTransportError(404, ABRIDGED)).toThrow()
+    expect(() => encodeReply(Buffer.alloc(0), ABRIDGED)).toThrow()
+  })
+
+  it('round-trips error bodies through encodeReply framing', () => {
+    for (const tag of [ABRIDGED, INTERMEDIATE]) {
+      for (const code of [-403, -404, -429, -444]) {
+        const framed = encodeTransportError(code, tag)
+        const body = tag.equals(ABRIDGED) ? framed.subarray(1) : framed.subarray(4)
+        expect(body.readInt32LE(0)).toBe(code)
+      }
+    }
   })
 })
 
