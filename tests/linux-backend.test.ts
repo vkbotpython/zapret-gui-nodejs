@@ -263,7 +263,11 @@ describe('askpass handling', () => {
 })
 
 describe('hasRootPrivilege hold semantics', () => {
-  it('reports false before any grant (pkexec/doas never probe interactively)', async () => {
+  // GitLab SaaS runners execute as root (GitHub's ubuntu-latest does not):
+  // "false before any grant" is vacuous when euid is already 0.
+  it.skipIf(typeof process.geteuid === 'function' && process.geteuid() === 0)(
+    'reports false before any grant (pkexec/doas never probe interactively)',
+    async () => {
     process.env.TEST_PLATFORM = 'linux'
     const { hasRootPrivilege, resetPrivilegeCache } = await import('../src/main/linux-privilege')
     try {
