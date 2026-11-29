@@ -18,13 +18,11 @@
 <p align="center">
   <a href="https://gitlab.com/avencores/zapret-gui-nodejs"><img src="https://img.shields.io/badge/Node.js-43853D?style=for-the-badge&logo=node.js&logoColor=white" alt="Node.js"></a>
   <a href="./LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-blue?style=for-the-badge" alt="GPL-3.0 License"></a>
-  <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/releases/permalink/latest"><img src="https://img.shields.io/gitlab/v/release/avencores/zapret-gui-nodejs?style=for-the-badge" alt="Latest release"></a>
+  <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/tags"><img src="https://img.shields.io/gitlab/v/tag/avencores/zapret-gui-nodejs?style=for-the-badge" alt="Latest GitLab tag"></a>
   <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/starrers"><img src="https://img.shields.io/gitlab/stars/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab stars"></a>
-  <img src="https://img.shields.io/gitlab/forks/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab forks">
-  <a href="https://gitlab.com/avencores/zapret-gui-nodejs">
-  <img src="https://img.shields.io/gitlab/stars/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab stars"></a>
+  <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/forks"><img src="https://img.shields.io/gitlab/forks/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab forks"></a>
   <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/merge_requests"><img src="https://img.shields.io/gitlab/merge-requests/open/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab merge requests"></a>
-  <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/issues"><img src="https://img.shields.io/gitlab/issues/open/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab issues"></a>
+  <a href="https://gitlab.com/avencores/zapret-gui-nodejs/-/work_items?type=ISSUE"><img src="https://img.shields.io/gitlab/issues/open/avencores/zapret-gui-nodejs?style=for-the-badge" alt="GitLab issues"></a>
 </p>
 
 Десктопный GUI для [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
