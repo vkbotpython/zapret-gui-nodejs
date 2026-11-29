@@ -131,8 +131,7 @@
 
 ## 📡 Telegram-прокси (встроенный MTProto → WebSocket мост)
 
-Сделан на базе [Flowseal/tg-ws-proxy](https://github.com/Flowseal/tg-ws-proxy) —
-TypeScript-порт оригинала,
+TypeScript-порт WebSocket-режима [Flowseal/tg-ws-proxy v1.12.0](https://github.com/Flowseal/tg-ws-proxy/releases/tag/v1.12.0)
 работает внутри приложения (`src/main/tg-proxy.ts`) без внешних зависимостей —
 только встроенные `node:net` / `node:tls` / `node:crypto` (raw TLS+WebSocket клиент
 написан вручную, как и `RawWebSocket` в оригинале).
@@ -143,7 +142,7 @@ TypeScript-порт оригинала,
 2. Извлекает DC ID / media-флаг / протокол через AES-256-CTR + `sha256(prekey + secret)`
 3. Поднимает TLS WebSocket к DC (`kws{dc}(−1).web.telegram.org/apiws`), каждый MTProto-пакет — отдельный WS-фрейм (`MsgSplitter` режет TCP-поток по границам пакетов abridged/intermediate)
 4. Трафик перешифровывается на лету (4 потока `CryptoCtx`: клиент ↔ прокси ↔ Telegram)
-5. Fallback-цепочка: прямое WS → CF-прокси (`kws{dc}.*`, пул доменов с hourly-refresh с GitHub) → прямое TCP `:443` (включая `203 → 91.105.192.100`, у DC203 нет WS-релеев)
+5. Fallback-цепочка: прямое WS → Cloudflare Worker (если настроен) → CF-прокси (`kws{dc}.*`, пул доменов обновляется с GitHub каждый час) → прямое TCP `:443` (включая `203 → 91.105.192.100`, у DC203 нет WS-релеев). При таймауте TLS для Cloudflare автоматически пробуется WebSocket по HTTP на порту 80.
 
 Подключение Telegram Desktop: Настройки → Продвинутые → Тип соединения → Прокси → MTProto,
 сервер `127.0.0.1`, порт `1443`, secret из приложения — или одной кнопкой «Открыть в Telegram»
@@ -161,7 +160,7 @@ TypeScript-порт оригинала,
   перенастраивать после каждого перезапуска)
 * Свои CF-домены при задании вытесняют авто-пул с GitHub; Worker-домены пробуются первыми
   (`/apiws?dst=<ip>&dc=<n>`); FakeTLS-домен включает `ee`-секреты с маскировкой под SNI
-  (чужие пробы уходят на настоящий `:443` маскирующего домена, plain-HTTP — в 301 редирект)
+  (чужие пробы и повторные ClientHello уходят на настоящий `:443` маскирующего домена, plain-HTTP — в 301 редирект)
 * Автозапуск прокси при старте приложения (`tgProxy.autoStart`), graceful stop при выходе/сбросе
 * Логи идут через общий логгер с источником `tg-proxy`
 * IPC-каналы `tg-proxy:start` / `stop` / `restart` / `get-status` / `get-stats` / `update-settings` / `open-link`
@@ -171,7 +170,7 @@ TypeScript-порт оригинала,
 * Клиентский сокет ставится на `pause()` на время dial upstream и `resume()` при старте моста:
   сокет без `data`-слушателя во flowing-режиме Node.js **молча теряет** пайплайнированные байты —
   без этого все сессии висели с `^0.0B v0.0B` до idle-таймаута
-* Вне скоупа остаются только `--verbose` / `--log-file`: всё и так идёт в общий `app.log`
+* HTTP/2-маршрут оригинала не используется. Вместо `--verbose` / `--log-file` сообщения идут в журнал приложения
   (у shared-логгера нет debug-уровня), а `--buf-kb` применён как `highWaterMark`
   исходящих сокетов (у Node нет API для `SO_RCVBUF`/`SO_SNDBUF`)
 

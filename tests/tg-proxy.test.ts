@@ -1,11 +1,13 @@
 /** Unit tests for the built-in Telegram MTProto→WS proxy (pure helpers + lifecycle). */
-import { describe, it, expect } from 'vitest'
+import { afterEach, describe, it, expect, vi } from 'vitest'
 import crypto from 'node:crypto'
 import net from 'node:net'
 import {
   AesCtr,
+  CfWorkerPool,
   FakeTlsSession,
   MsgSplitter,
+  RawWebSocket,
   buildCfWorkerPath,
   buildCryptoCtx,
   buildServerHello,
@@ -43,6 +45,7 @@ import {
   verifyClientHello,
   wrapTlsRecords,
   wsDomains,
+  WsConnectTimeout,
   WsHandshakeError,
   xorMask
 } from '../src/main/tg-proxy'
@@ -500,16 +503,16 @@ describe('readTcpExactly pipelining (dial-gap regression)', () => {
   }, 15000)
 })
 
-describe('tg-proxy lifecycle (localhost, no upstream)', () => {
-  /** Ask the OS for a free port (port 0 is remapped to 1443 by normalize). */
-  async function getFreePort(): Promise<number> {
-    const s = net.createServer()
-    await new Promise<void>((r) => s.listen(0, '127.0.0.1', r))
-    const port = (s.address() as net.AddressInfo).port
-    await new Promise<void>((r) => s.close(() => r()))
-    return port
-  }
+/** Ask the OS for a free port (port 0 is remapped to 1443 by normalize). */
+async function getFreePort(): Promise<number> {
+  const s = net.createServer()
+  await new Promise<void>((r) => s.listen(0, '127.0.0.1', r))
+  const port = (s.address() as net.AddressInfo).port
+  await new Promise<void>((r) => s.close(() => r()))
+  return port
+}
 
+describe('tg-proxy lifecycle (localhost, no upstream)', () => {
   it('starts on an ephemeral port, counts bad handshakes, stops cleanly', async () => {
     const secret = generateTgSecret()
     expect(isTgProxyRunning()).toBe(false)
@@ -813,6 +816,186 @@ describe('FakeTLS', () => {
     await serverSide
     expect(got).toEqual(payload)
   }, 15000)
+})
+
+describe('tg-ws-proxy v1.12.0 regressions', () => {
+  const sockets = new Set<net.Socket>()
+  let upstream: net.Server | undefined
+
+  afterEach(async () => {
+    await stopTgProxy()
+    for (const socket of sockets) socket.destroy()
+    sockets.clear()
+    if (upstream) await new Promise<void>((resolve) => upstream!.close(() => resolve()))
+    upstream = undefined
+    vi.restoreAllMocks()
+  })
+
+  async function routeToLoopback(host: string, onConnection: (socket: net.Socket) => void): Promise<void> {
+    const server = net.createServer((socket) => {
+      sockets.add(socket)
+      socket.on('error', () => undefined)
+      onConnection(socket)
+    })
+    await new Promise<void>((resolve, reject) => {
+      server.once('error', reject)
+      server.listen(0, '127.0.0.1', resolve)
+    })
+    upstream = server
+    const { port } = server.address() as net.AddressInfo
+    const originalConnect = net.Socket.prototype.connect
+    vi.spyOn(net.Socket.prototype, 'connect').mockImplementation(function (this: net.Socket, ...args: unknown[]) {
+      const options = args[0] as net.TcpSocketConnectOpts | undefined
+      if (options?.host === host) return Reflect.apply(originalConnect, this, [{ host: '127.0.0.1', port }])
+      return Reflect.apply(originalConnect, this, args)
+    })
+  }
+
+  function connectClient(port: number): net.Socket {
+    const socket = net.connect({ host: '127.0.0.1', port })
+    sockets.add(socket)
+    socket.on('error', () => undefined)
+    return socket
+  }
+
+  it('closes stalled WebSocket upgrades when the deadline expires', async () => {
+    let upstreamClosed = false
+    const host = 'stalled.example.com'
+    await routeToLoopback(host, (socket) => {
+      socket.once('close', () => { upstreamClosed = true })
+      socket.resume()
+    })
+    await expect(RawWebSocket.connect(host, host, 200, undefined, undefined, undefined, false)).rejects.toThrow(WsConnectTimeout)
+    await vi.waitFor(() => expect(upstreamClosed).toBe(true))
+  })
+
+  it('cancels setup on disconnect and closes upstreams before reusing the listen port', async () => {
+    const receivedUpgrade = vi.fn()
+    const closedUpstream = vi.fn()
+    await routeToLoopback('kws203.relay.example.com', (socket) => {
+      socket.once('data', receivedUpgrade)
+      socket.once('close', closedUpstream)
+    })
+    const secret = generateTgSecret()
+    const port = await getFreePort()
+    const options = { port, secret, noDirect: true, noSecure: true, poolSize: 0, cfDomains: ['relay.example.com'] }
+    await startTgProxy(options)
+    const { packet } = craftClientHandshake(Buffer.from(secret, 'hex'), 203, Buffer.alloc(4, 0xee))
+    const first = connectClient(port)
+    first.write(packet)
+    await vi.waitFor(() => expect(receivedUpgrade).toHaveBeenCalledTimes(1))
+    first.end()
+    await vi.waitFor(() => expect(closedUpstream).toHaveBeenCalledTimes(1))
+
+    const second = connectClient(port)
+    second.write(packet)
+    await vi.waitFor(() => expect(receivedUpgrade).toHaveBeenCalledTimes(2))
+    const stopping = stopTgProxy()
+    const restarting = startTgProxy(options)
+    await stopping
+    await expect(restarting).resolves.toEqual({ host: '127.0.0.1', port })
+    await vi.waitFor(() => expect(closedUpstream).toHaveBeenCalledTimes(2))
+    expect(getTgProxyStats()).toMatchObject({ running: true, connectionsTotal: 0, connectionsActive: 0 })
+  })
+
+  it('cancels in-flight Worker pool warmup on stop', async () => {
+    const domain = 'worker.example.com'
+    let warmedSocket: net.Socket | undefined
+    await routeToLoopback(domain, (socket) => {
+      warmedSocket = socket
+      socket.resume()
+    })
+    await startTgProxy({
+      port: await getFreePort(), secret: generateTgSecret(), noDirect: true,
+      poolSize: 1, cfProxyEnabled: false, workerDomains: [domain]
+    })
+    await vi.waitFor(() => expect(warmedSocket).toBeDefined())
+    await stopTgProxy()
+    await vi.waitFor(() => expect([...sockets].every((socket) => socket.destroyed)).toBe(true))
+  })
+
+  it.each(['plain MTProto', 'FakeTLS'])('retries a TLS timeout over HTTP and bridges pipelined %s until WS closes', async (mode) => {
+    const host = 'kws203.relay.example.com'
+    let relay: net.Socket | undefined
+    let bytesReceived = 0
+    await routeToLoopback(host, (socket) => {
+      relay = socket
+      socket.once('data', () => {
+        socket.write('HTTP/1.1 101 Switching Protocols\r\n\r\n')
+        socket.on('data', (chunk: Buffer) => { bytesReceived += chunk.length })
+      })
+    })
+    const connect = vi.spyOn(RawWebSocket, 'connect').mockRejectedValueOnce(new WsConnectTimeout())
+    const secret = generateTgSecret()
+    const port = await getFreePort()
+    const fakeTlsDomain = mode === 'FakeTLS' ? 'mask.example.com' : ''
+    await startTgProxy({ port, secret, noDirect: true, poolSize: 0, cfDomains: ['relay.example.com'], fakeTlsDomain })
+    const secretBytes = Buffer.from(secret, 'hex')
+    const { packet, prekeyIv } = craftClientHandshake(secretBytes, 203, Buffer.alloc(4, 0xee))
+    const key = crypto.createHash('sha256').update(prekeyIv.subarray(0, 32)).update(secretBytes).digest()
+    const clientCipher = new AesCtr(key, prekeyIv.subarray(32))
+    clientCipher.update(Buffer.alloc(64))
+    const payload = Buffer.from([4, 0, 0, 0, 1, 2, 3, 4])
+    const initAndPayload = Buffer.concat([packet, clientCipher.update(payload)])
+    const client = connectClient(port)
+    client.resume()
+    client.write(fakeTlsDomain ? Buffer.concat([craftClientHello(secretBytes).hello, wrapTlsRecords(initAndPayload)]) : initAndPayload)
+    // Two masked frames: the 64-byte relay init and one complete MTProto packet.
+    await vi.waitFor(() => expect(bytesReceived).toBe(6 + 64 + 6 + payload.length))
+    expect(connect.mock.calls.map((call) => [call[0], call[6]])).toEqual([[host, true], [host, false]])
+    expect(getTgProxyStats().connectionsActive).toBe(1)
+    relay!.end()
+    await vi.waitFor(() => {
+      expect(client.destroyed).toBe(true)
+      expect(getTgProxyStats().connectionsActive).toBe(0)
+    })
+  })
+
+  it('switches Worker transport on timeout and shares a Worker rate limit across DCs until restart', async () => {
+    const pool = new CfWorkerPool()
+    const domain = 'worker.example.com'
+    const connect = vi.spyOn(RawWebSocket, 'connect')
+      .mockRejectedValueOnce(new WsConnectTimeout())
+      .mockRejectedValue(new WsHandshakeError(429, 'Too Many Requests'))
+    // The running settings determine whether the Worker may try TLS.
+    await startTgProxy({ port: await getFreePort(), secret: generateTgSecret(), noDirect: true, poolSize: 0, cfProxyEnabled: false })
+    expect(await pool.connectOne([domain], '127.0.0.1', 2)).toBeNull()
+    expect(connect.mock.calls.map((call) => call[6])).toEqual([true, false])
+    expect(pool.availableDomains([domain])).toEqual([])
+    expect(await pool.connectOne([domain], '127.0.0.1', 4)).toBeNull()
+    expect(connect).toHaveBeenCalledTimes(2)
+    pool.clear()
+    expect(pool.availableDomains([domain])).toEqual([domain])
+  })
+
+  it('relays a replayed authenticated FakeTLS ClientHello to the masking host after restart', async () => {
+    const mask = 'mask.example.com'
+    let forwarded: Buffer | undefined
+    const secret = generateTgSecret()
+    const { hello, sessionId } = craftClientHello(Buffer.from(secret, 'hex'))
+    await routeToLoopback(mask, (socket) => {
+      void readTcpExactly(socket, hello.length, 1000).then((bytes) => {
+        forwarded = bytes
+        socket.write('mask response')
+      }, () => undefined)
+    })
+    const port = await getFreePort()
+    const options = { port, secret, noDirect: true, poolSize: 0, cfProxyEnabled: false, fakeTlsDomain: mask }
+    await startTgProxy(options)
+    const first = connectClient(port)
+    first.write(hello)
+    const reply = await readTcpExactly(first, 76, 1000)
+    expect(reply[0]).toBe(0x16)
+    expect(reply.subarray(44)).toEqual(sessionId)
+    expect(forwarded).toBeUndefined()
+
+    await stopTgProxy()
+    await startTgProxy(options)
+    const second = connectClient(port)
+    second.write(hello)
+    expect(await readTcpExactly(second, 13, 1000)).toEqual(Buffer.from('mask response'))
+    expect(forwarded).toEqual(hello)
+  })
 })
 
 describe('tg-proxy TCP fallback session lifetime (regression)', () => {

@@ -1,7 +1,7 @@
 /**
  * Built-in Telegram MTProto → WebSocket bridge proxy.
  *
- * TypeScript port of Flowseal/tg-ws-proxy (MIT) running in-process:
+ * TypeScript port of the Flowseal/tg-ws-proxy v1.12.0 WebSocket routes (MIT):
  * listens on `127.0.0.1:1443`, intercepts the 64-byte MTProto obfuscation
  * init packet, extracts the DC id and bridges the session over a TLS
  * WebSocket to the Telegram DC (`kws{dc}.web.telegram.org/apiws`),
@@ -21,6 +21,7 @@
  */
 import crypto from 'node:crypto'
 import dgram from 'node:dgram'
+import { setMaxListeners } from 'node:events'
 import net from 'node:net'
 import tls from 'node:tls'
 import { info, warn, err } from './logger'
@@ -64,6 +65,8 @@ const WS_FAIL_TIMEOUT_MS = 2000
 const WS_CONNECT_TIMEOUT_MS = 5000
 const CF_CONNECT_TIMEOUT_MS = 10000
 const TCP_FALLBACK_TIMEOUT_MS = 10000
+const WS_INIT_TIMEOUT_MS = 10000
+const WS_CLOSE_TIMEOUT_MS = 2000
 const CLIENT_INIT_TIMEOUT_MS = 10000
 const IP_FAIL_COOLDOWN_MS = 3600 * 1000
 const DC_FAIL_COOLDOWN_MS = 60 * 1000
@@ -660,9 +663,7 @@ interface PendingRead {
 }
 
 /**
- * Minimal TLS WebSocket (binary) client speaking to Telegram DCs.
- * Certificate verification is disabled like upstream (`CERT_NONE`) —
- * MTProto payloads are end-to-end encrypted regardless of transport TLS.
+ * Minimal WebSocket (binary) client speaking to Telegram DCs and CF relays.
  */
 export class RawWebSocket {
   static readonly OP_CONT = 0x0
@@ -682,11 +683,11 @@ export class RawWebSocket {
     socket.on('data', (d: Buffer) => {
       this.buf = Buffer.concat([this.buf, d])
       this.pump()
+      if (this.waiters.length === 0) socket.pause()
     })
-    socket.on('close', () => this.failAll(new Error('socket closed')))
-    socket.on('error', () => {
-      /* surfaced via pending reads / recv returning null */
-    })
+    socket.once('close', () => this.failAll(new Error('socket closed')))
+    socket.on('error', () => this.destroy())
+    if (extra.length === 0) socket.resume()
   }
 
   static async connect(
@@ -696,102 +697,68 @@ export class RawWebSocket {
     wsPath = TG_PROXY_WS_PATH,
     sni?: string,
     highWaterMark?: number,
-    secure = true
+    secure = true,
+    signal?: AbortSignal
   ): Promise<RawWebSocket> {
-    const hwm = highWaterMark !== undefined && Number.isFinite(highWaterMark) && highWaterMark > 0 ? Math.floor(highWaterMark) : 0
-    // `--no-secure` (upstream `secure=False`): plain WS over port 80, no TLS.
-    // Used only for CF-proxy / CF-worker upstreams; direct Telegram DC
-    // dials always stay on 443/TLS.
-    const hwmOpts =
-      hwm > 0
-        ? ({
-            readableHighWaterMark: hwm,
-            writableHighWaterMark: hwm
-          } as net.SocketConstructorOpts)
-        : null
-    let socket: net.Socket
-    if (!secure) {
-      const plain = hwmOpts ? new net.Socket(hwmOpts) : new net.Socket()
-      plain.setNoDelay(true)
-      try {
-        await connectPlainSocket(plain, host, 80, Math.min(timeoutMs, 10000))
-        socket = plain
-      } catch (e) {
-        try {
-          plain.destroy()
-        } catch {
-          /* ignore */
-        }
-        throw e
+    const deadline = performance.now() + timeoutMs
+    const remaining = (): number => deadline - performance.now()
+    const plain = await connectTcp(host, secure ? 443 : 80, Math.min(remaining(), 10000), highWaterMark, signal)
+    let socket = plain
+    try {
+      if (secure) {
+        // Fronting verifies the chain with a certificate for Telegram's host.
+        socket = tls.connect({
+          socket: plain,
+          servername: sni ?? domain,
+          rejectUnauthorized: true,
+          ...(sni !== undefined ? { checkServerIdentity: () => undefined } : {})
+        })
+        await waitForSocketConnect(socket, 'secureConnect', remaining(), signal)
       }
-    } else if (hwmOpts) {
-      // `--buf-kb`: backing TCP socket with explicit water marks, then TLS
-      // over it (Node has no SO_RCVBUF/SO_SNDBUF API — this is the closest
-      // equivalent controlling kernel↔userspace chunking; the cast is needed
-      // because @types/node omits HWM in SocketConstructorOpts, but the
-      // options reach stream.Duplex at runtime).
-      const plain = new net.Socket(hwmOpts)
-      plain.setNoDelay(true)
-      try {
-        await connectPlainSocket(plain, host, 443, Math.min(timeoutMs, 10000))
-        socket = await wrapTlsOverSocket(plain, sni ?? domain, Math.min(timeoutMs, 10000), sni !== undefined)
-      } catch (e) {
-        try {
-          plain.destroy()
-        } catch {
-          /* ignore */
-        }
-        throw e
+      const wsKey = crypto.randomBytes(16).toString('base64')
+      const req =
+        `GET ${wsPath} HTTP/1.1\r\n` +
+        `Host: ${domain}\r\n` +
+        'Upgrade: websocket\r\n' +
+        'Connection: Upgrade\r\n' +
+        `Sec-WebSocket-Key: ${wsKey}\r\n` +
+        'Sec-WebSocket-Version: 13\r\n' +
+        'Sec-WebSocket-Protocol: binary\r\n' +
+        '\r\n'
+      const { head, extra } = await readHttpHead(socket, req, remaining(), signal)
+      signal?.throwIfAborted()
+      const [first = 'empty response', ...lines] = head.split(/\r?\n/).filter(Boolean)
+      const statusCode = Number.parseInt(first.split(' ')[1], 10)
+      if (statusCode === 101) return new RawWebSocket(socket, extra)
+      const headers: Record<string, string> = {}
+      for (const line of lines) {
+        const sep = line.indexOf(':')
+        if (sep > 0) headers[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim()
       }
-    } else {
-      // Mirrors upstream `_ssl_ctx` / `_ssl_ctx_fronting`: direct dials verify
-      // the chain + hostname, fronted dials (`sprinthost.ru` SNI) verify the
-      // chain but skip the hostname check (cert is for web.telegram.org).
-      const fronting = sni !== undefined
-      const tlsSock = tls.connect({
-        host,
-        port: 443,
-        servername: sni ?? domain,
-        rejectUnauthorized: true,
-        ...(fronting ? { checkServerIdentity: () => undefined } : {})
-      })
-      tlsSock.setNoDelay(true)
-      try {
-        await waitForSocketConnect(tlsSock, Math.min(timeoutMs, 10000))
-      } catch (e) {
-        tlsSock.destroy()
-        throw e
-      }
-      socket = tlsSock
-    }
-    const wsKey = crypto.randomBytes(16).toString('base64')
-    const req =
-      `GET ${wsPath} HTTP/1.1\r\n` +
-      `Host: ${domain}\r\n` +
-      'Upgrade: websocket\r\n' +
-      'Connection: Upgrade\r\n' +
-      `Sec-WebSocket-Key: ${wsKey}\r\n` +
-      'Sec-WebSocket-Version: 13\r\n' +
-      'Sec-WebSocket-Protocol: binary\r\n' +
-      '\r\n'
-    socket.write(req)
-    const { head, extra } = await readHttpHead(socket, timeoutMs)
-    const lines = head.split('\r\n').filter((l) => l.length > 0)
-    if (lines.length === 0) {
+      throw new WsHandshakeError(Number.isFinite(statusCode) ? statusCode : 0, first, headers, headers.location)
+    } catch (e) {
       socket.destroy()
-      throw new WsHandshakeError(0, 'empty response')
+      plain.destroy()
+      throw e
     }
-    const first = lines[0]
-    const parts = first.split(' ')
-    const statusCode = parts.length >= 2 ? Number.parseInt(parts[1], 10) : 0
-    if (statusCode === 101) return new RawWebSocket(socket, extra)
-    const headers: Record<string, string> = {}
-    for (const line of lines.slice(1)) {
-      const sep = line.indexOf(':')
-      if (sep > 0) headers[line.slice(0, sep).trim().toLowerCase()] = line.slice(sep + 1).trim()
+  }
+
+  async sendInit(data: Buffer, signal?: AbortSignal): Promise<void> {
+    const timeout = setTimeout(() => this.destroy(), WS_INIT_TIMEOUT_MS)
+    timeout.unref()
+    const abort = (): void => this.destroy()
+    signal?.addEventListener('abort', abort, { once: true })
+    try {
+      signal?.throwIfAborted()
+      await this.send(data)
+      signal?.throwIfAborted()
+    } catch (e) {
+      this.destroy()
+      throw e
+    } finally {
+      clearTimeout(timeout)
+      signal?.removeEventListener('abort', abort)
     }
-    socket.destroy()
-    throw new WsHandshakeError(Number.isFinite(statusCode) ? statusCode : 0, first, headers, headers['location'])
   }
 
   async send(data: Buffer): Promise<void> {
@@ -806,7 +773,7 @@ export class RawWebSocket {
 
   /** Next binary message, or null on upstream close. */
   async recv(): Promise<Buffer | null> {
-    while (!this.closed) {
+    while (!this.closed || this.buf.length > 0) {
       const hdr = await this.readExactly(2)
       const fin = (hdr[0] & 0x80) !== 0
       const opcode = hdr[0] & 0x0f
@@ -824,12 +791,7 @@ export class RawWebSocket {
       if (maskKey) payload = xorMask(payload, maskKey)
 
       if (opcode === RawWebSocket.OP_CLOSE) {
-        this.closed = true
-        try {
-          await this.writeBuf(buildWsFrame(RawWebSocket.OP_CLOSE, payload.subarray(0, 2), true))
-        } catch {
-          /* best effort */
-        }
+        await this.close(payload.subarray(0, 2))
         return null
       }
       if (opcode === RawWebSocket.OP_PING) {
@@ -857,24 +819,25 @@ export class RawWebSocket {
     return null
   }
 
-  async close(): Promise<void> {
+  async close(payload: Buffer = Buffer.alloc(0)): Promise<void> {
     if (this.closed) return
     this.closed = true
+    const timeout = setTimeout(() => this.destroy(), WS_CLOSE_TIMEOUT_MS)
+    timeout.unref()
     try {
-      await this.writeBuf(buildWsFrame(RawWebSocket.OP_CLOSE, Buffer.alloc(0), true))
+      await this.writeBuf(buildWsFrame(RawWebSocket.OP_CLOSE, payload, true))
     } catch {
       /* ignore */
+    } finally {
+      clearTimeout(timeout)
+      this.destroy()
     }
-    this.socket.destroy()
   }
 
   destroy(): void {
-    this.closed = true
-    try {
-      this.socket.destroy()
-    } catch {
-      /* ignore */
-    }
+    this.buf = Buffer.alloc(0)
+    this.failAll(new Error('socket closed'))
+    this.socket.destroy()
   }
 
   private readU16(b: Buffer): number {
@@ -882,16 +845,7 @@ export class RawWebSocket {
   }
 
   private writeBuf(data: Buffer): Promise<void> {
-    return new Promise((resolve, reject) => {
-      if (this.closed) {
-        reject(new Error('WebSocket closed'))
-        return
-      }
-      this.socket.write(data, (e) => {
-        if (e) reject(e)
-        else resolve()
-      })
-    })
+    return writeSocket(this.socket, data)
   }
 
   private readExactly(n: number): Promise<Buffer> {
@@ -910,6 +864,7 @@ export class RawWebSocket {
       }, 120000)
       timer.unref?.()
       this.waiters.push({ n, resolve, reject, timer })
+      this.socket.resume()
     })
   }
 
@@ -936,17 +891,12 @@ export class RawWebSocket {
   }
 }
 
-function waitForSocketConnect(socket: net.Socket, timeoutMs: number): Promise<void> {
+function waitForSocketConnect(socket: net.Socket, event: 'connect' | 'secureConnect', timeoutMs: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
-    if (socket.connecting === false && !socket.destroyed) {
-      resolve()
-      return
-    }
-    const timer = setTimeout(() => {
-      cleanup()
-      reject(new WsConnectTimeout())
-    }, timeoutMs)
-    timer.unref?.()
+    signal?.throwIfAborted()
+    if (timeoutMs <= 0) throw new WsConnectTimeout()
+    const timer = setTimeout(() => onError(new WsConnectTimeout()), timeoutMs)
+    timer.unref()
     const onConnect = (): void => {
       cleanup()
       resolve()
@@ -955,95 +905,39 @@ function waitForSocketConnect(socket: net.Socket, timeoutMs: number): Promise<vo
       cleanup()
       reject(e)
     }
+    const onAbort = (): void => onError(signal?.reason)
+    const onClose = (): void => onError(new Error('socket closed during connect'))
     const cleanup = (): void => {
       clearTimeout(timer)
-      socket.removeListener('secureConnect', onConnect)
-      socket.removeListener('connect', onConnect)
+      socket.removeListener(event, onConnect)
       socket.removeListener('error', onError)
+      socket.removeListener('close', onClose)
+      signal?.removeEventListener('abort', onAbort)
     }
-    socket.once('secureConnect', onConnect)
-    socket.once('connect', onConnect)
+    socket.once(event, onConnect)
     socket.once('error', onError)
+    socket.once('close', onClose)
+    signal?.addEventListener('abort', onAbort, { once: true })
   })
 }
 
-/** Connect a plain TCP socket with timeout (for the `--buf-kb` HWM path). */
-function connectPlainSocket(socket: net.Socket, host: string, port: number, timeoutMs: number): Promise<void> {
+function writeSocket(socket: net.Socket, data: Buffer | string): Promise<void> {
   return new Promise((resolve, reject) => {
-    const timer = setTimeout(() => {
-      cleanup()
-      try {
-        socket.destroy()
-      } catch {
-        /* ignore */
-      }
-      reject(new WsConnectTimeout())
-    }, timeoutMs)
-    timer.unref?.()
-    const onConnect = (): void => {
-      cleanup()
-      resolve()
-    }
-    const onError = (e: Error): void => {
-      cleanup()
-      reject(e)
-    }
-    const cleanup = (): void => {
-      clearTimeout(timer)
-      socket.removeListener('connect', onConnect)
-      socket.removeListener('error', onError)
-    }
-    socket.once('connect', onConnect)
-    socket.once('error', onError)
-    socket.connect({ host, port })
+    if (socket.destroyed) throw new Error('socket closed')
+    const onClose = (): void => reject(new Error('socket closed'))
+    socket.once('close', onClose)
+    socket.write(data, (e) => {
+      socket.removeListener('close', onClose)
+      if (e) reject(e)
+      else resolve()
+    })
   })
 }
 
-/** TLS-wrap an already-connected plain socket (SNI preserved). */
-function wrapTlsOverSocket(plain: net.Socket, servername: string, timeoutMs: number, fronting = false): Promise<tls.TLSSocket> {
+function readHttpHead(socket: net.Socket, request: string, timeoutMs: number, signal?: AbortSignal): Promise<{ head: string; extra: Buffer }> {
   return new Promise((resolve, reject) => {
-    let tlsSock: tls.TLSSocket
-    try {
-      tlsSock = tls.connect({
-        socket: plain,
-        servername,
-        rejectUnauthorized: true,
-        ...(fronting ? { checkServerIdentity: () => undefined } : {})
-      })
-    } catch (e) {
-      reject(e instanceof Error ? e : new Error(String(e)))
-      return
-    }
-    const timer = setTimeout(() => {
-      cleanup()
-      try {
-        tlsSock.destroy()
-      } catch {
-        /* ignore */
-      }
-      reject(new WsConnectTimeout())
-    }, timeoutMs)
-    timer.unref?.()
-    const onSecure = (): void => {
-      cleanup()
-      resolve(tlsSock)
-    }
-    const onError = (e: Error): void => {
-      cleanup()
-      reject(e)
-    }
-    const cleanup = (): void => {
-      clearTimeout(timer)
-      tlsSock.removeListener('secureConnect', onSecure)
-      tlsSock.removeListener('error', onError)
-    }
-    tlsSock.once('secureConnect', onSecure)
-    tlsSock.once('error', onError)
-  })
-}
-
-function readHttpHead(socket: net.Socket, timeoutMs: number): Promise<{ head: string; extra: Buffer }> {
-  return new Promise((resolve, reject) => {
+    signal?.throwIfAborted()
+    if (timeoutMs <= 0) throw new WsConnectTimeout('WS handshake timed out')
     let acc = Buffer.alloc(0)
     const timer = setTimeout(() => {
       cleanup()
@@ -1059,31 +953,33 @@ function readHttpHead(socket: net.Socket, timeoutMs: number): Promise<{ head: st
         idx = acc.indexOf('\n\n')
         skip = 2
       }
-      if (idx >= 0) {
+      if (idx > 65536 || (idx < 0 && acc.length > 65536)) {
+        onError(new WsHandshakeError(0, 'header too large'))
+      } else if (idx >= 0) {
         cleanup()
         resolve({ head: acc.subarray(0, idx).toString('utf8'), extra: Buffer.from(acc.subarray(idx + skip)) })
-      } else if (acc.length > 65536) {
-        cleanup()
-        reject(new WsHandshakeError(0, 'header too large'))
       }
     }
     const onError = (e: Error): void => {
       cleanup()
       reject(e)
     }
-    const onClose = (): void => {
-      cleanup()
-      reject(new WsHandshakeError(0, 'connection closed during handshake'))
-    }
+    const onClose = (): void => onError(new WsHandshakeError(0, 'connection closed during handshake'))
+    const onAbort = (): void => onError(signal?.reason)
     const cleanup = (): void => {
       clearTimeout(timer)
+      socket.pause()
       socket.removeListener('data', onData)
       socket.removeListener('error', onError)
       socket.removeListener('close', onClose)
+      signal?.removeEventListener('abort', onAbort)
     }
     socket.on('data', onData)
     socket.once('error', onError)
     socket.once('close', onClose)
+    signal?.addEventListener('abort', onAbort, { once: true })
+    socket.resume()
+    socket.write(request)
   })
 }
 
@@ -1177,18 +1073,18 @@ export const balancer = new CfBalancer()
 const CFPROXY_DOMAINS_URL = 'https://raw.githubusercontent.com/Flowseal/tg-ws-proxy/main/.github/cfproxy-domains.txt'
 
 /** Best-effort hourly refresh of the CF domain pool (never throws). */
-async function refreshCfProxyDomains(): Promise<void> {
+async function refreshCfProxyDomains({ signal }: AbortController): Promise<void> {
   try {
-    const ctrl = new AbortController()
-    const timer = setTimeout(() => ctrl.abort(), 10000)
-    timer.unref?.()
     const res = await fetch(`${CFPROXY_DOMAINS_URL}?${Math.random().toString(36).slice(2)}`, {
       headers: { 'User-Agent': 'zapret-gui-tg-proxy' },
-      signal: ctrl.signal
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10000)])
     })
-    clearTimeout(timer)
-    if (!res.ok) return
+    if (!res.ok) {
+      await res.body?.cancel()
+      return
+    }
     const text = await res.text()
+    if (signal.aborted) return
     const decoded = text
       .split('\n')
       .map((l) => l.trim())
@@ -1214,13 +1110,24 @@ const WS_POOL_CHECK_INTERVAL_MS = 5000
 const REFILL_BACKOFF_INITIAL_MS = 1000
 const REFILL_BACKOFF_MAX_MS = 3600 * 1000
 const CF_WORKER_POOL_MAX_AGE_MS = 100 * 1000
-const CF_WORKER_PER_DC_LIMIT = 1
+const CF_WORKER_FAILURE_COOLDOWN_MS = 60 * 1000
+const CF_WORKER_WARMUP_TIMEOUT_MS = 8000
+const CF_PROXY_TIMEOUT_COOLDOWN_MS = 30 * 1000
+const CF_PROXY_ATTEMPT_TIMEOUTS_MS = [3000, 3000, 5000, 5000, CF_CONNECT_TIMEOUT_MS]
 /** SNI used for domain-fronting when the direct SNI is blocked (mirrors pool.py). */
 const FRONTING_SNI = 'sprinthost.ru'
 
+function createPoolController(): AbortController {
+  const controller = new AbortController()
+  // One signal cancels all parallel warmup dials (several per DC).
+  setMaxListeners(0, controller.signal)
+  return controller
+}
+
 export class WsPool {
+  private controller = createPoolController()
   private idle = new Map<string, PooledWs[]>()
-  private refilling = new Set<string>()
+  private refilling = new Map<string, Promise<void>>()
   private refillFailures = new Map<string, number>()
   private refillAfter = new Map<string, number>()
   private rotationTimer: NodeJS.Timeout | null = null
@@ -1238,12 +1145,12 @@ export class WsPool {
       bucket = []
       this.idle.set(k, bucket)
     }
-    const now = Date.now()
+    const now = performance.now()
     while (bucket.length > 0) {
       const item = bucket.shift()
       if (!item) break
       if (now - item.created > WS_POOL_MAX_AGE_MS || item.ws.closed) {
-        void item.ws.close().catch(() => undefined)
+        item.ws.destroy()
         continue
       }
       counters.poolHits += 1
@@ -1261,11 +1168,10 @@ export class WsPool {
     const k = this.key(dc, isMedia)
     const bucket = this.idle.get(k) ?? []
     if (activePoolSize <= 0 || bucket.length >= activePoolSize || ws.closed) {
-      if (!ws.closed) void ws.close().catch(() => undefined)
-      else this.idle.set(k, bucket)
+      ws.destroy()
       return
     }
-    bucket.push({ ws, created: Date.now() })
+    bucket.push({ ws, created: performance.now() })
     this.idle.set(k, bucket)
     this.ensureRotation()
   }
@@ -1280,60 +1186,64 @@ export class WsPool {
   scheduleRefill(dc: number, isMedia: boolean, targetIp: string, domains: string[]): void {
     const k = this.key(dc, isMedia)
     if (this.refilling.has(k)) return
-    if (Date.now() < (this.refillAfter.get(k) ?? 0)) return
+    if (performance.now() < (this.refillAfter.get(k) ?? 0)) return
     const bucket = this.idle.get(k)
     if (activePoolSize <= 0 || (bucket && bucket.length >= activePoolSize)) return
-    this.refilling.add(k)
-    void (async () => {
+    const { signal } = this.controller
+    const task = (async () => {
       try {
         const current = this.idle.get(k) ?? []
         const needed = Math.max(0, activePoolSize - current.length)
         if (needed <= 0) return
         let connected = 0
         // Parallel dials like upstream (`needed` tasks), each tries fronting first.
-        const results = await Promise.all(
-          Array.from({ length: needed }, () => this.connectOne(targetIp, [...domains]).catch(() => null))
-        )
-        for (const ws of results) {
-          if (ws) {
-            this.put(dc, isMedia, ws)
-            connected += 1
+        await Promise.all(Array.from({ length: needed }, async () => {
+          const ws = await this.connectOne(targetIp, domains, signal).catch(() => null)
+          if (!ws) return
+          if (signal.aborted || ws.closed) {
+            ws.destroy()
+            return
           }
-        }
+          this.put(dc, isMedia, ws)
+          connected += 1
+        }))
+        if (signal.aborted) return
         if (connected > 0) {
           this.reportSuccess(dc, isMedia)
         } else {
           const failures = (this.refillFailures.get(k) ?? 0) + 1
           this.refillFailures.set(k, failures)
           const delay = Math.min(REFILL_BACKOFF_INITIAL_MS * 2 ** Math.min(failures - 1, 12), REFILL_BACKOFF_MAX_MS)
-          this.refillAfter.set(k, Date.now() + delay)
+          this.refillAfter.set(k, performance.now() + delay)
         }
       } catch {
         /* best effort */
       } finally {
-        this.refilling.delete(k)
+        if (!signal.aborted) this.refilling.delete(k)
       }
     })()
+    this.refilling.set(k, task)
   }
 
   /** Single WS dial with fronting fallback (mirrors `_connect_one`). */
-  private async connectOne(targetIp: string, domains: string[]): Promise<RawWebSocket | null> {
+  private async connectOne(targetIp: string, domains: string[], signal: AbortSignal): Promise<RawWebSocket | null> {
     const hwm = activeHwm > 0 ? activeHwm : undefined
     for (const domain of domains) {
       if (this.tryFrontingFirst) {
-        const fronted = await this.connectFronted(targetIp, domain, hwm)
+        const fronted = await this.connectFronted(targetIp, domain, hwm, signal)
         if (fronted) return fronted
       }
       try {
-        const ws = await RawWebSocket.connect(targetIp, domain, WS_CONNECT_TIMEOUT_MS, TG_PROXY_WS_PATH, undefined, hwm)
-        this.tryFrontingFirst = false
+        const ws = await RawWebSocket.connect(targetIp, domain, WS_CONNECT_TIMEOUT_MS, TG_PROXY_WS_PATH, undefined, hwm, true, signal)
+        if (!signal.aborted) this.tryFrontingFirst = false
         return ws
       } catch (e) {
+        signal.throwIfAborted()
         if (e instanceof WsHandshakeError && e.isRedirect) continue
         // Timeout / reset → try fronted SNI before giving up on this domain.
         if (e instanceof WsConnectTimeout || (e instanceof Error && /closed|reset|timeout/i.test(e.message))) {
           if (this.tryFrontingFirst) return null
-          const fronted = await this.connectFronted(targetIp, domain, hwm)
+          const fronted = await this.connectFronted(targetIp, domain, hwm, signal)
           if (fronted) return fronted
           continue
         }
@@ -1344,13 +1254,16 @@ export class WsPool {
     return null
   }
 
-  private async connectFronted(targetIp: string, domain: string, hwm?: number): Promise<RawWebSocket | null> {
+  private async connectFronted(targetIp: string, domain: string, hwm: number | undefined, signal: AbortSignal): Promise<RawWebSocket | null> {
     try {
-      const ws = await RawWebSocket.connect(targetIp, domain, WS_CONNECT_TIMEOUT_MS, TG_PROXY_WS_PATH, FRONTING_SNI, hwm)
-      counters.fronting += 1
-      this.tryFrontingFirst = true
+      const ws = await RawWebSocket.connect(targetIp, domain, WS_CONNECT_TIMEOUT_MS, TG_PROXY_WS_PATH, FRONTING_SNI, hwm, true, signal)
+      if (!signal.aborted) {
+        counters.fronting += 1
+        this.tryFrontingFirst = true
+      }
       return ws
     } catch {
+      signal.throwIfAborted()
       return null
     }
   }
@@ -1360,13 +1273,13 @@ export class WsPool {
     if (this.rotationTimer) return
     this.rotationTimer = setInterval(() => {
       try {
-        const now = Date.now()
+        const now = performance.now()
         let hasWork = false
-        for (const [k, bucket] of this.idle) {
+        for (const bucket of this.idle.values()) {
           const ready: PooledWs[] = []
           for (const item of bucket.splice(0)) {
             if (now - item.created >= WS_POOL_MAX_AGE_MS || item.ws.closed) {
-              void item.ws.close().catch(() => undefined)
+              item.ws.destroy()
             } else {
               ready.push(item)
             }
@@ -1395,7 +1308,10 @@ export class WsPool {
     }
   }
 
-  clear(): void {
+  async clear(): Promise<void> {
+    const pending = [...this.refilling.values()]
+    this.controller.abort()
+    this.controller = createPoolController()
     if (this.rotationTimer) {
       clearInterval(this.rotationTimer)
       this.rotationTimer = null
@@ -1414,6 +1330,7 @@ export class WsPool {
     this.refillFailures.clear()
     this.refillAfter.clear()
     this.tryFrontingFirst = false
+    await Promise.all(pending)
   }
 }
 
@@ -1430,20 +1347,22 @@ interface PooledWorkerWs {
  * Workers relay to `dst` themselves, so one warm socket per DC is enough.
  */
 export class CfWorkerPool {
-  private idle = new Map<number, PooledWorkerWs[]>()
-  private refilling = new Set<number>()
+  private controller = createPoolController()
+  private idle = new Map<number, PooledWorkerWs>()
+  private refilling = new Map<number, Promise<void>>()
+  private refillFailures = new Map<number, number>()
+  private refillAfter = new Map<number, number>()
+  private exhaustedUntil = new Map<string, number>()
+  private preferSecure = true
+  private routes = new Map<number, { dst: string; domains: string[] }>()
+  private rotationTimer: NodeJS.Timeout | null = null
 
   get(dc: number): { ws: RawWebSocket; domain: string } | null {
-    const bucket = this.idle.get(dc) ?? []
-    this.idle.set(dc, bucket)
-    const now = Date.now()
-    while (bucket.length > 0) {
-      const item = bucket.shift()
-      if (!item) break
-      if (now - item.created > CF_WORKER_POOL_MAX_AGE_MS || item.ws.closed) {
-        void item.ws.close().catch(() => undefined)
-        continue
-      }
+    if (activePoolSize <= 0) return null
+    this.dropStale(dc)
+    const item = this.idle.get(dc)
+    if (item) {
+      this.idle.delete(dc)
       counters.cfPoolHits += 1
       return { ws: item.ws, domain: item.domain }
     }
@@ -1452,100 +1371,136 @@ export class CfWorkerPool {
   }
 
   put(dc: number, ws: RawWebSocket, domain: string): void {
-    if (ws.closed) return
-    const bucket = this.idle.get(dc) ?? []
-    const limit = Math.min(activePoolSize > 0 ? activePoolSize : CF_WORKER_PER_DC_LIMIT, CF_WORKER_PER_DC_LIMIT)
-    if (bucket.length >= limit) {
-      void ws.close().catch(() => undefined)
+    this.dropStale(dc)
+    if (activePoolSize <= 0 || ws.closed || this.idle.has(dc)) {
+      ws.destroy()
       return
     }
-    bucket.push({ ws, created: Date.now(), domain })
-    this.idle.set(dc, bucket)
+    this.idle.set(dc, { ws, created: performance.now(), domain })
+  }
+
+  private dropStale(dc: number): void {
+    const item = this.idle.get(dc)
+    if (item && (item.ws.closed || performance.now() - item.created >= CF_WORKER_POOL_MAX_AGE_MS)) {
+      this.idle.delete(dc)
+      item.ws.destroy()
+    }
   }
 
   availableDomains(domains: string[]): string[] {
-    return shuffled([...new Set(domains)])
+    const now = performance.now()
+    return shuffled([...new Set(domains)].filter((domain) => (this.exhaustedUntil.get(domain) ?? 0) <= now))
   }
 
   scheduleRefill(dc: number, fallbackDst: string, workerDomains: string[]): void {
-    if (this.refilling.has(dc)) return
-    const bucket = this.idle.get(dc) ?? []
-    const limit = Math.min(activePoolSize > 0 ? activePoolSize : CF_WORKER_PER_DC_LIMIT, CF_WORKER_PER_DC_LIMIT)
-    if (bucket.length >= limit) return
-    this.refilling.add(dc)
-    void (async () => {
+    if (activePoolSize <= 0 || workerDomains.length === 0) return
+    this.routes.set(dc, { dst: fallbackDst, domains: workerDomains })
+    if (!this.rotationTimer) {
+      this.rotationTimer = setInterval(() => {
+        for (const [dc, { dst, domains }] of this.routes) this.scheduleRefill(dc, dst, domains)
+      }, WS_POOL_CHECK_INTERVAL_MS)
+      this.rotationTimer.unref()
+    }
+    this.dropStale(dc)
+    const now = performance.now()
+    if (this.refilling.has(dc) || this.idle.has(dc) || now < (this.refillAfter.get(dc) ?? 0)) return
+    if (this.deferIfExhausted(dc, workerDomains, now)) return
+    const { signal } = this.controller
+    const task = (async () => {
       try {
-        const conn = await this.connectOne([...workerDomains], fallbackDst, dc)
-        if (conn) this.put(dc, conn.ws, conn.domain)
+        const conn = await this.connectOne(workerDomains, fallbackDst, dc, signal, undefined, CF_WORKER_WARMUP_TIMEOUT_MS)
+        if (signal.aborted) {
+          conn?.ws.destroy()
+          return
+        }
+        if (conn) {
+          this.put(dc, conn.ws, conn.domain)
+          this.refillFailures.delete(dc)
+          this.refillAfter.delete(dc)
+        } else {
+          const now = performance.now()
+          if (this.deferIfExhausted(dc, workerDomains, now)) return
+          const failures = (this.refillFailures.get(dc) ?? 0) + 1
+          this.refillFailures.set(dc, failures)
+          const delay = Math.min(REFILL_BACKOFF_INITIAL_MS * 2 ** Math.min(failures - 1, 12), REFILL_BACKOFF_MAX_MS)
+          this.refillAfter.set(dc, now + delay)
+        }
       } catch {
         /* best effort */
       } finally {
-        this.refilling.delete(dc)
+        if (!signal.aborted) this.refilling.delete(dc)
       }
     })()
+    this.refilling.set(dc, task)
   }
 
-  async connectOne(workerDomains: string[], fallbackDst: string, dc: number): Promise<{ ws: RawWebSocket; domain: string } | null> {
+  private deferIfExhausted(dc: number, domains: string[], now: number): boolean {
+    const next = Math.min(...domains.map((domain) => this.exhaustedUntil.get(domain) ?? now))
+    if (next <= now) return false
+    this.refillAfter.set(dc, next)
+    return true
+  }
+
+  async connectOne(
+    workerDomains: string[], fallbackDst: string, dc: number, signal?: AbortSignal,
+    reportError?: (error: unknown) => void, timeoutMs = CF_CONNECT_TIMEOUT_MS
+  ): Promise<{ ws: RawWebSocket; domain: string } | null> {
     const path = buildCfWorkerPath(fallbackDst, dc)
-    // Mirrors upstream `secure=not proxy_config.disable_secure`.
-    const secure = !activeNoSecure
+    const modes = activeNoSecure ? [false] : [this.preferSecure, !this.preferSecure]
     for (const workerDomain of this.availableDomains(workerDomains)) {
-      try {
-        const ws = await RawWebSocket.connect(
-          workerDomain,
-          workerDomain,
-          CF_CONNECT_TIMEOUT_MS,
-          path,
-          undefined,
-          activeHwm > 0 ? activeHwm : undefined,
-          secure
-        )
-        return { ws, domain: workerDomain }
-      } catch {
-        continue
+      // Another DC's attempt may have exhausted this domain since the list was built.
+      if ((this.exhaustedUntil.get(workerDomain) ?? 0) > performance.now()) continue
+      for (const [index, secure] of modes.entries()) {
+        try {
+          const ws = await RawWebSocket.connect(workerDomain, workerDomain, timeoutMs, path, undefined, activeHwm, secure, signal)
+          if (!signal?.aborted) this.preferSecure = secure
+          return { ws, domain: workerDomain }
+        } catch (e) {
+          signal?.throwIfAborted()
+          if (e instanceof WsConnectTimeout && index + 1 < modes.length) continue
+          this.reportFailure(workerDomain, e)
+          reportError?.(e)
+          break
+        }
       }
     }
     return null
   }
 
-  warmup(dcRedirects: Record<number, string>): void {
-    if (activeWorkerDomains.length === 0) return
-    for (const [dcStr, targetIp] of Object.entries(dcRedirects)) {
-      const dc = Number(dcStr)
-      // Upstream warms workers only for DCs missing from direct targets;
-      // warming all known DCs is harmless and keeps behaviour simple.
-      this.scheduleRefill(dc, targetIp, [...activeWorkerDomains])
+  private reportFailure(domain: string, error: unknown): void {
+    const now = performance.now()
+    if ((this.exhaustedUntil.get(domain) ?? 0) > now) return
+    if (error instanceof WsHandshakeError && error.statusCode === 429) {
+      const dayMs = 24 * 60 * 60 * 1000
+      this.exhaustedUntil.set(domain, now + dayMs - Date.now() % dayMs)
+    } else if (error instanceof WsHandshakeError ? error.statusCode >= 500 : error instanceof WsConnectTimeout || (error instanceof Error && 'code' in error)) {
+      this.exhaustedUntil.set(domain, now + CF_WORKER_FAILURE_COOLDOWN_MS)
+    } else {
+      return
     }
+    const seconds = Math.ceil((this.exhaustedUntil.get(domain)! - now) / 1000)
+    warn('tg-proxy', `CF worker ${censorDomains(domain)} paused for ${seconds}s: ${censorDomains(String(error))}`)
   }
 
-  clear(): void {
-    for (const bucket of this.idle.values()) {
-      for (const item of bucket) {
-        try {
-          item.ws.destroy()
-        } catch {
-          /* ignore */
-        }
-      }
-    }
+  async clear(): Promise<void> {
+    const pending = [...this.refilling.values()]
+    this.controller.abort()
+    this.controller = createPoolController()
+    if (this.rotationTimer) clearInterval(this.rotationTimer)
+    this.rotationTimer = null
+    for (const item of this.idle.values()) item.ws.destroy()
     this.idle.clear()
     this.refilling.clear()
+    this.refillFailures.clear()
+    this.refillAfter.clear()
+    this.exhaustedUntil.clear()
+    this.routes.clear()
+    this.preferSecure = true
+    await Promise.all(pending)
   }
 }
 
 export const cfWorkerPool = new CfWorkerPool()
-
-async function connectFirstWs(targetIp: string, domains: string[], wsPath: string, timeoutMs: number): Promise<RawWebSocket | null> {
-  for (const domain of domains) {
-    try {
-      return await RawWebSocket.connect(targetIp, domain, timeoutMs, wsPath, undefined, activeHwm > 0 ? activeHwm : undefined)
-    } catch (e) {
-      if (e instanceof WsHandshakeError && e.isRedirect) continue
-      return null
-    }
-  }
-  return null
-}
 
 // ---------------------------------------------------------------------------
 // FakeTLS (`ee`-secrets) — mirrors proxy/fake_tls.py
@@ -1563,6 +1518,26 @@ const TLS_RECORD_CCS = 0x14
 const TLS_RECORD_APPDATA = 0x17
 const TLS_APPDATA_MAX = 16384
 const FAKE_TLS_TS_TOLERANCE_S = 120
+const FAKE_TLS_REPLAY_WINDOW_MS = (2 * FAKE_TLS_TS_TOLERANCE_S + 1) * 1000
+const FAKE_TLS_REPLAY_CACHE_SIZE = 65536
+
+// Only authenticated hellos enter the cache. Keep it across proxy restarts.
+const seenClientHellos = new Map<string, number>()
+
+function rememberClientHello(clientRandom: Buffer): boolean {
+  const now = performance.now()
+  for (const [key, expiry] of seenClientHellos) {
+    if (expiry > now) break
+    seenClientHellos.delete(key)
+  }
+  const key = clientRandom.toString('hex')
+  if (seenClientHellos.has(key)) return false
+  if (seenClientHellos.size >= FAKE_TLS_REPLAY_CACHE_SIZE) {
+    seenClientHellos.delete(seenClientHellos.keys().next().value!)
+  }
+  seenClientHellos.set(key, now + FAKE_TLS_REPLAY_WINDOW_MS)
+  return true
+}
 
 const FAKE_TLS_CCS_FRAME = Buffer.from([0x14, 0x03, 0x03, 0x00, 0x01, 0x01])
 
@@ -1642,17 +1617,6 @@ export function wrapTlsRecords(data: Buffer): Buffer {
   return Buffer.concat(parts)
 }
 
-/** Drain helper: resolve once the socket flushes. */
-function waitDrain(socket: net.Socket): Promise<void> {
-  return new Promise((resolve) => {
-    try {
-      socket.once('drain', () => resolve())
-    } catch {
-      resolve()
-    }
-  })
-}
-
 /**
  * Totally-ordered byte reader over a socket (buffered, pause-aware).
  * Unlike `readTcpExactly`, it never detaches: safe for the record loop.
@@ -1666,20 +1630,23 @@ class SocketReader {
     socket.on('data', (d: Buffer) => {
       this.buf = Buffer.concat([this.buf, d])
       this.pump()
+      if (this.waiters.length === 0) socket.pause()
     })
+    socket.once('end', () => this.fail(new Error('socket ended')))
     socket.once('close', () => this.fail(new Error('socket closed')))
     socket.once('error', (e: Error) => this.fail(e))
   }
 
   readExactly(n: number): Promise<Buffer> {
-    if (this.failed) return Promise.reject(this.failed)
     if (this.buf.length >= n) {
       const out = Buffer.from(this.buf.subarray(0, n))
       this.buf = Buffer.from(this.buf.subarray(n))
       return Promise.resolve(out)
     }
+    if (this.failed) return Promise.reject(this.failed)
     return new Promise<Buffer>((resolve, reject) => {
       this.waiters.push({ n, resolve, reject })
+      this.socket.resume()
     })
   }
 
@@ -1714,13 +1681,20 @@ export class FakeTlsSession {
   private readonly listeners = new Map<string, Set<(...args: any[]) => void>>()
   /** Leftover decrypted bytes from an over-sized record (mirrors FakeTlsStream._read_buf). */
   private pending = Buffer.alloc(0)
+  private paused = false
+  private resumeRecords?: () => void
   destroyed = false
 
   constructor(private readonly socket: net.Socket) {
     this.reader = new SocketReader(socket)
-    socket.once('close', () => this.emitLocal('close'))
+    socket.once('close', () => {
+      this.destroyed = true
+      this.resumeRecords?.()
+      this.emitLocal('close')
+    })
     socket.once('error', (e: Error) => this.emitLocal('error', e))
     socket.once('end', () => this.emitLocal('end'))
+    socket.on('drain', () => this.emitLocal('drain'))
   }
 
   /** Start the record-read loop (call once, after the handshake). */
@@ -1800,6 +1774,9 @@ export class FakeTlsSession {
         this.emitLocal('data', head)
       }
       for (;;) {
+        if (this.paused && !this.destroyed) {
+          await new Promise<void>((resolve) => { this.resumeRecords = resolve })
+        }
         if (this.destroyed) break
         const payload = await this.readRecord()
         if (payload === null) break
@@ -1807,6 +1784,8 @@ export class FakeTlsSession {
       }
     } catch {
       /* socket closed — terminate */
+    } finally {
+      this.destroy()
     }
   }
 
@@ -1828,20 +1807,14 @@ export class FakeTlsSession {
   }
 
   resume(): net.Socket {
-    try {
-      this.socket.resume()
-    } catch {
-      /* ignore */
-    }
+    this.paused = false
+    this.resumeRecords?.()
+    this.resumeRecords = undefined
     return this.socket
   }
 
   pause(): net.Socket {
-    try {
-      this.socket.pause()
-    } catch {
-      /* ignore */
-    }
+    this.paused = true
     return this.socket
   }
 
@@ -1890,51 +1863,32 @@ export class FakeTlsSession {
  * Relay a wrong-secret probe to the real masking domain (`:443`),
  * prefixing the already-read ClientHello (mirrors `proxy_to_masking_domain`).
  */
-export async function proxyToMaskingDomain(client: net.Socket, initialData: Buffer, domain: string, label: string): Promise<void> {
+export async function proxyToMaskingDomain(client: net.Socket, initialData: Buffer, domain: string, label: string, setup?: ClientSetup): Promise<void> {
   counters.masked += 1
   let upstream: net.Socket
   try {
-    upstream = await connectTcp(domain, 443, TCP_FALLBACK_TIMEOUT_MS)
+    upstream = await connectTcp(domain, 443, TCP_FALLBACK_TIMEOUT_MS, 0, setup?.signal)
   } catch (e) {
+    setup?.signal.throwIfAborted()
     warn('tg-proxy', `[${label}] masking: cannot connect to masking domain:443: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
     return
   }
   info('tg-proxy', `[${label}] masking relay to :443`)
   try {
+    setup?.ready()
     if (initialData.length > 0) {
       upstream.write(Buffer.from(initialData))
     }
-    const relay = (src: net.Socket, dst: net.Socket): Promise<void> =>
-      new Promise((resolve) => {
-        const onData = (chunk: Buffer): void => {
-          try {
-            if (!dst.destroyed) dst.write(chunk)
-          } catch {
-            resolve()
-          }
-        }
-        const done = (): void => {
-          src.removeListener('data', onData)
-          resolve()
-        }
-        // Domain names stay out of the logs (mirrors DomainCensorFilter).
-        src.on('data', onData)
-        src.once('close', done)
-        src.once('error', done)
-      })
-    try {
-      client.resume()
-    } catch {
-      /* ignore */
-    }
-    await Promise.race([relay(client, upstream), relay(upstream, client)])
+    const relays = Promise.race([forwardTcp(client, upstream), forwardTcp(upstream, client)])
+    client.resume()
+    await relays
   } finally {
     try {
       upstream.destroy()
     } catch {
       /* ignore */
     }
-    destroyClient(client)
+    client.destroy()
   }
 }
 
@@ -2070,11 +2024,20 @@ let activeProxyProtocol = false
 let activeNoSecure = false
 let activeNoDirect = false
 let cfRefreshTimer: NodeJS.Timeout | null = null
+let cfRefreshController: AbortController | null = null
+let lifecycle: Promise<unknown> = Promise.resolve()
 const counters: Counters = freshCounters()
-const clients = new Set<net.Socket>()
+const clients = new Map<net.Socket, { controller: AbortController; task: Promise<void> }>()
 const wsBlacklist = new Set<string>()
 const dcFailUntil = new Map<string, number>()
 const ipFailUntil = new Map<string, number>()
+const cfTimeoutUntil = new Map<string, number>()
+let cfTlsScore = 0
+
+interface ClientSetup {
+  signal: AbortSignal
+  ready(): void
+}
 
 export function isTgProxyRunning(): boolean {
   return running && server !== null
@@ -2201,15 +2164,6 @@ export function readTcpLine(socket: net.Socket, timeoutMs: number, maxLen = 512)
   })
 }
 
-function destroyClient(socket: net.Socket): void {
-  clients.delete(socket)
-  try {
-    socket.destroy()
-  } catch {
-    /* ignore */
-  }
-}
-
 /**
  * Minimal socket surface used by the bridge pumps — satisfied by both
  * `net.Socket` (plain MTProto) and {@link FakeTlsSession} (`ee`-secrets).
@@ -2226,10 +2180,16 @@ export interface BridgeSocket {
 }
 
 /** TCP(client) → WS(telegram) with re-encryption + packet splitting. */
-async function pumpTcpToWs(client: BridgeSocket, ws: RawWebSocket, ctx: CryptoCtx, splitter: MsgSplitter | null, label: string): Promise<string | null> {
-  let chain: Promise<void> = Promise.resolve()
-  let failure: string | null = null
-  const done = new Promise<string | null>((resolve) => {
+function pumpTcpToWs(client: BridgeSocket, ws: RawWebSocket, ctx: CryptoCtx, splitter: MsgSplitter | null): Promise<string | null> {
+  return new Promise((resolve) => {
+    let pending = Promise.resolve()
+    const finish = (reason: string | null): void => {
+      client.removeListener('data', onData)
+      client.removeListener('end', onEnd)
+      client.removeListener('error', onError)
+      client.removeListener('close', onClose)
+      resolve(reason)
+    }
     const onData = (chunk: Buffer): void => {
       counters.bytesUp += chunk.length
       let plain: Buffer
@@ -2238,51 +2198,33 @@ async function pumpTcpToWs(client: BridgeSocket, ws: RawWebSocket, ctx: CryptoCt
         plain = ctx.cltDec.update(chunk)
         out = ctx.tgEnc.update(plain)
       } catch (e) {
-        failure = `crypto: ${e instanceof Error ? e.message : String(e)}`
-        client.removeListener('data', onData)
-        resolve(failure)
+        finish(`crypto: ${String(e)}`)
         return
       }
       const parts = splitter ? splitter.split(out, plain) : [out]
       if (parts.length === 0) return
-      chain = chain
-        .then(() => (parts.length > 1 ? ws.sendBatch(parts) : ws.send(parts[0])))
-        .catch((e: unknown) => {
-          failure = `upstream: ${e instanceof Error ? e.message : String(e)}`
-          client.removeListener('data', onData)
-          resolve(failure)
-        })
+      client.pause()
+      pending = parts.length > 1 ? ws.sendBatch(parts) : ws.send(parts[0])
+      void pending.then(
+        () => { if (!client.destroyed) client.resume() },
+        (e: unknown) => finish(`upstream: ${String(e)}`)
+      )
     }
     const onEnd = (): void => {
-      const tail = splitter ? splitter.flush() : []
-      if (tail.length > 0) {
-        chain = chain
-          .then(() => ws.send(tail[0]))
-          .catch(() => undefined)
-          .then(() => undefined)
-      }
       client.removeListener('data', onData)
-      void chain.then(() => resolve(failure))
+      const tail = splitter?.flush()[0]
+      void pending.then(() => tail ? ws.send(tail) : undefined).then(
+        () => finish(null),
+        (e: unknown) => finish(`upstream: ${String(e)}`)
+      )
     }
-    const onError = (e: Error): void => {
-      client.removeListener('data', onData)
-      resolve(`client: ${e.message}`)
-    }
-    const onClose = (): void => {
-      client.removeListener('data', onData)
-      void chain.then(() => resolve(failure))
-    }
+    const onError = (e: Error): void => finish(`client: ${e.message}`)
+    const onClose = (): void => finish('client: closed')
     client.on('data', onData)
     client.once('end', onEnd)
     client.once('error', onError)
     client.once('close', onClose)
   })
-  try {
-    return await done
-  } catch (e) {
-    warn('tg-proxy', `[${label}] tcp->ws ended: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
-    return 'client: error'
-  }
 }
 
 /** WS(telegram) → TCP(client) with re-encryption. */
@@ -2336,114 +2278,98 @@ async function bridgeWs(
   label: string,
   dc: number,
   isMedia: boolean,
-  teardown: () => void
+  signal: AbortSignal
 ): Promise<void> {
   const dcTag = `DC${dc}${isMedia ? 'm' : ''}`
   const up0 = counters.bytesUp
   const down0 = counters.bytesDown
-  const t0 = Date.now()
+  const t0 = performance.now()
   // Listeners attach synchronously inside the pumps (same tick), so resuming
   // here cannot lose data — buffered bytes are redelivered on resume.
-  const pumps = Promise.all([pumpTcpToWs(io, ws, ctx, splitter, label), pumpWsToTcp(io, ws, ctx)])
+  const abort = (): void => ws.destroy()
+  signal.addEventListener('abort', abort, { once: true })
+  let pumps: Promise<string | null>[] = []
   try {
+    signal.throwIfAborted()
+    pumps = [pumpTcpToWs(io, ws, ctx, splitter), pumpWsToTcp(io, ws, ctx)]
     io.resume()
-  } catch {
-    /* ignore */
-  }
-  const [upErr, downErr] = await pumps
-  const reason = upErr ?? downErr ?? 'normal'
-  const elapsed = ((Date.now() - t0) / 1000).toFixed(1)
-  info('tg-proxy', `[${label}] ${dcTag} WS session closed (${reason}): ^${humanBytes(counters.bytesUp - up0)} v${humanBytes(counters.bytesDown - down0)} in ${elapsed}s`)
-  try {
+    if (io instanceof FakeTlsSession) io.start()
+    const reason = (await Promise.race(pumps)) ?? 'normal'
+    const elapsed = ((performance.now() - t0) / 1000).toFixed(1)
+    info('tg-proxy', `[${label}] ${dcTag} WS session closed (${reason}): ^${humanBytes(counters.bytesUp - up0)} v${humanBytes(counters.bytesDown - down0)} in ${elapsed}s`)
     await ws.close()
-  } catch {
-    /* ignore */
+  } finally {
+    ws.destroy()
+    io.destroy()
+    signal.removeEventListener('abort', abort)
+    await Promise.all(pumps)
   }
-  try {
-    teardown()
-  } catch {
-    /* ignore */
-  }
+}
+
+function forwardTcp(src: BridgeSocket, dst: BridgeSocket, transform = (chunk: Buffer) => chunk): Promise<void> {
+  return new Promise((resolve) => {
+    const onDrain = (): void => { src.resume() }
+    const done = (): void => {
+      src.removeListener('data', onData)
+      src.removeListener('close', done)
+      src.removeListener('error', done)
+      dst.removeListener('drain', onDrain)
+      resolve()
+    }
+    const onData = (chunk: Buffer): void => {
+      try {
+        if (dst.destroyed) done()
+        else if (!dst.write(transform(chunk))) {
+          src.pause()
+          dst.once('drain', onDrain)
+        }
+      } catch {
+        done()
+      }
+    }
+    src.on('data', onData)
+    src.once('close', done)
+    src.once('error', done)
+  })
 }
 
 /** Bidirectional TCP↔TCP bridge with re-encryption (direct fallback). */
-async function bridgeTcp(io: BridgeSocket, remote: net.Socket, ctx: CryptoCtx, teardown: () => void): Promise<void> {
-  const forward = (src: BridgeSocket, dst: BridgeSocket, isUp: boolean): Promise<void> =>
-    new Promise((resolve) => {
-      const onData = (chunk: Buffer): void => {
-        let out: Buffer
-        try {
-          out = isUp
-            ? ctx.tgEnc.update(Buffer.from(ctx.cltDec.update(Buffer.from(chunk))))
-            : ctx.cltEnc.update(Buffer.from(ctx.tgDec.update(Buffer.from(chunk))))
-        } catch {
-          resolve()
-          return
-        }
-        if (isUp) counters.bytesUp += chunk.length
-        else counters.bytesDown += chunk.length
-        try {
-          if (!dst.destroyed) dst.write(out)
-        } catch {
-          resolve()
-        }
-      }
-      const done = (): void => {
-        src.removeListener('data', onData)
-        resolve()
-      }
-      src.on('data', onData)
-      src.once('close', done)
-      src.once('error', done)
-    })
-  const both = Promise.race([forward(io, remote, true), forward(remote, io, false)])
-  // `forward` attached synchronously above — resume now to redeliver anything
-  // buffered while the TCP dial was in flight (see readTcpExactly).
-  try {
-    io.resume()
-    remote.resume()
-  } catch {
-    /* ignore */
-  }
-  await both
-  try {
-    remote.destroy()
-  } catch {
-    /* ignore */
-  }
-  try {
-    teardown()
-  } catch {
-    /* ignore */
-  }
+async function bridgeTcp(io: BridgeSocket, remote: net.Socket, ctx: CryptoCtx): Promise<void> {
+  const up = forwardTcp(io, remote, (chunk) => {
+    counters.bytesUp += chunk.length
+    return ctx.tgEnc.update(ctx.cltDec.update(chunk))
+  })
+  const down = forwardTcp(remote, io, (chunk) => {
+    counters.bytesDown += chunk.length
+    return ctx.cltEnc.update(ctx.tgDec.update(chunk))
+  })
+  io.resume()
+  if (io instanceof FakeTlsSession) io.start()
+  await Promise.race([up, down])
+  remote.destroy()
+  io.destroy()
+  await Promise.all([up, down])
 }
 
-function connectTcp(host: string, port: number, timeoutMs: number, highWaterMark = 0): Promise<net.Socket> {
-  return new Promise((resolve, reject) => {
-    // See RawWebSocket.connect: HWM options are cast (same @types gap).
-    const s =
-      highWaterMark > 0
-        ? new net.Socket({
-            readableHighWaterMark: highWaterMark,
-            writableHighWaterMark: highWaterMark
-          } as net.SocketConstructorOpts)
-        : new net.Socket()
-    s.setNoDelay(true)
-    const timer = setTimeout(() => {
-      s.destroy()
-      reject(new Error(`TCP connect to ${host}:${port} timed out`))
-    }, timeoutMs)
-    timer.unref?.()
-    s.once('connect', () => {
-      clearTimeout(timer)
-      resolve(s)
-    })
-    s.once('error', (e) => {
-      clearTimeout(timer)
-      reject(e)
-    })
-    s.connect({ host, port })
-  })
+async function connectTcp(host: string, port: number, timeoutMs: number, highWaterMark = 0, signal?: AbortSignal): Promise<net.Socket> {
+  signal?.throwIfAborted()
+  if (timeoutMs <= 0) throw new WsConnectTimeout()
+  // The Duplex water marks are forwarded by net.Socket at runtime.
+  const options = Number.isFinite(highWaterMark) && highWaterMark > 0
+    ? { readableHighWaterMark: highWaterMark, writableHighWaterMark: highWaterMark } as net.SocketConstructorOpts
+    : undefined
+  const socket = new net.Socket(options)
+  socket.setNoDelay(true)
+  socket.on('error', () => socket.destroy())
+  try {
+    socket.connect({ host, port })
+    await waitForSocketConnect(socket, 'connect', timeoutMs, signal)
+    signal?.throwIfAborted()
+    return socket
+  } catch (e) {
+    socket.destroy()
+    throw e
+  }
 }
 
 /**
@@ -2471,10 +2397,7 @@ async function sendTransportErrorToNative(
   warn('tg-proxy', `[${label}] reporting MTProto transport error=${code} to client`)
   try {
     const wrote = io.write(enc)
-    // FakeTlsSession has no kernel drain signal — its write() already
-    // queued TLS records; only plain sockets may need a drain wait.
     if (wrote !== false || io.destroyed) return
-    if (typeof (io as unknown as { writableLength?: unknown }).writableLength !== 'number') return
     await new Promise<void>((resolve) => {
       const timer = setTimeout(() => {
         cleanup()
@@ -2517,34 +2440,60 @@ async function sendTransportErrorToNative(
   }
 }
 
-async function cfProxyFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoCtx, splitter: MsgSplitter | null, label: string, dc: number, isMedia: boolean, teardown: () => void, transport?: { code: number | null }): Promise<boolean> {
+async function cfProxyFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoCtx, splitter: MsgSplitter | null, label: string, dc: number, isMedia: boolean, setup: ClientSetup, transport?: { code: number | null }): Promise<boolean> {
   const mediaTag = isMedia ? ' media' : ''
-  // Mirrors upstream `secure=not proxy_config.disable_secure` (`--no-secure`
-  // uses plain port 80 for CF-proxy connections).
-  const secure = !activeNoSecure
-  info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> trying CF proxy${secure ? '' : ' (plain :80)'}`)
-  for (const base of balancer.getDomainsForDc(dc)) {
+  const domains = balancer.getDomainsForDc(dc)
+  const retrySingleDomain = !activeNoSecure && domains.length === 1
+  if (retrySingleDomain) domains.push(domains[0])
+  const tlsFirst = cfTlsScore >= 0
+  let timeouts = 0
+  for (const [index, base] of domains.entries()) {
+    const alternate = timeouts % 2 !== 0 || (retrySingleDomain && index === 1 && timeouts === 0)
+    const secure = !activeNoSecure && (tlsFirst !== alternate)
+    // Share cooldown across DCs, but keep TLS and plain HTTP independent.
+    const key = `${base}:${secure}`
+    const retryAt = cfTimeoutUntil.get(key)
+    if (retryAt !== undefined) {
+      if (performance.now() < retryAt) continue
+      cfTimeoutUntil.set(key, Infinity)
+    }
     const domain = `kws${dc}.${base}`
+    let ws: RawWebSocket
     try {
-      const ws = await RawWebSocket.connect(domain, domain, CF_CONNECT_TIMEOUT_MS, TG_PROXY_WS_PATH, undefined, activeHwm > 0 ? activeHwm : undefined, secure)
-      if (balancer.updateDomainForDc(dc, base)) info('tg-proxy', `[${label}] Switched active CF domain`)
-      counters.cf += 1
-      await ws.send(Buffer.from(relayInit))
-      // Await the session like upstream (`do_fallback` runs the bridge to
-      // completion): returning early would let `handleClient`'s finally
-      // destroy the still-live client socket, killing every fallback session.
-      await bridgeWs(io, ws, ctx, splitter, label, dc, isMedia, teardown).catch(() => undefined)
-      return true
+      ws = await RawWebSocket.connect(domain, domain, CF_PROXY_ATTEMPT_TIMEOUTS_MS[timeouts], TG_PROXY_WS_PATH, undefined, activeHwm, secure, setup.signal)
     } catch (e) {
+      setup.signal.throwIfAborted()
+      if (e instanceof WsConnectTimeout) {
+        const now = performance.now()
+        for (const [oldKey, until] of cfTimeoutUntil) {
+          if (until + CF_PROXY_TIMEOUT_COOLDOWN_MS <= now) cfTimeoutUntil.delete(oldKey)
+        }
+        if (retryAt !== undefined || !cfTimeoutUntil.has(key)) cfTimeoutUntil.set(key, now + CF_PROXY_TIMEOUT_COOLDOWN_MS)
+        warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF proxy timed out (${secure ? 'TLS' : 'HTTP'})`)
+        if (++timeouts >= CF_PROXY_ATTEMPT_TIMEOUTS_MS.length) break
+        continue
+      }
+      cfTimeoutUntil.delete(key)
       const tcode = transportCodeFromHandshake(e)
       if (tcode !== null) {
         if (transport) transport.code = tcode
         counters.wsErrors += 1
         warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF proxy transport error=${tcode} (no cooldown)`.slice(0, 300))
-        continue
+      } else {
+        warn('tg-proxy', censorDomains(`[${label}] DC${dc}${mediaTag} CF proxy failed: ${String(e)}`).slice(0, 300))
       }
-      warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF proxy failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
+      if (retrySingleDomain) break
+      continue
+    } finally {
+      if (retryAt !== undefined && cfTimeoutUntil.get(key) === Infinity) cfTimeoutUntil.set(key, retryAt)
     }
+    cfTimeoutUntil.delete(key)
+    cfTlsScore += secure ? 1 : -1
+    if (balancer.updateDomainForDc(dc, base)) info('tg-proxy', `[${label}] Switched active CF domain`)
+    info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> CF proxy (${secure ? 'TLS' : 'HTTP'})`)
+    counters.cf += 1
+    await runWsSession(io, ws, relayInit, ctx, splitter, label, dc, isMedia, setup)
+    return true
   }
   return false
 }
@@ -2562,7 +2511,7 @@ async function cfWorkerFallback(
   dc: number,
   isMedia: boolean,
   fallbackDst: string,
-  teardown: () => void,
+  setup: ClientSetup,
   isTestDc: boolean,
   transport?: { code: number | null }
 ): Promise<boolean> {
@@ -2570,60 +2519,70 @@ async function cfWorkerFallback(
   if (activeWorkerDomains.length === 0) return false
   // Pooled worker socket first (test DCs never use the pool, like upstream).
   const pooled = isTestDc ? null : cfWorkerPool.get(dc)
+  if (!isTestDc) cfWorkerPool.scheduleRefill(dc, fallbackDst, activeWorkerDomains)
   if (pooled) {
     info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> CF worker pool hit for ${fallbackDst}`)
-    cfWorkerPool.scheduleRefill(dc, fallbackDst, [...activeWorkerDomains])
     counters.cf += 1
-    await pooled.ws.send(Buffer.from(relayInit))
-    await bridgeWs(io, pooled.ws, ctx, null, label, dc, isMedia, teardown).catch(() => undefined)
+    await runWsSession(io, pooled.ws, relayInit, ctx, null, label, dc, isMedia, setup)
     return true
   }
-  const path = buildCfWorkerPath(fallbackDst, dc)
-  // Mirrors upstream `secure=not proxy_config.disable_secure`.
-  const secure = !activeNoSecure
-  for (const workerDomain of cfWorkerPool.availableDomains([...activeWorkerDomains])) {
-    info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> trying CF worker for ${fallbackDst}${secure ? '' : ' (plain :80)'}`)
-    try {
-      const ws = await RawWebSocket.connect(workerDomain, workerDomain, CF_CONNECT_TIMEOUT_MS, path, undefined, activeHwm > 0 ? activeHwm : undefined, secure)
-      counters.cf += 1
-      await ws.send(Buffer.from(relayInit))
-      // Same as CF-proxy above: the bridge must run to completion here.
-      await bridgeWs(io, ws, ctx, null, label, dc, isMedia, teardown).catch(() => undefined)
-      return true
-    } catch (e) {
-      const tcode = transportCodeFromHandshake(e)
-      if (tcode !== null) {
-        if (transport) transport.code = tcode
-        counters.wsErrors += 1
-        warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF worker transport error=${tcode} (no cooldown)`.slice(0, 300))
-        continue
-      }
-      warn('tg-proxy', `[${label}] DC${dc}${mediaTag} CF worker failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
+  const conn = await cfWorkerPool.connectOne(activeWorkerDomains, fallbackDst, dc, setup.signal, (e) => {
+    const tcode = transportCodeFromHandshake(e)
+    if (tcode !== null) {
+      if (transport) transport.code = tcode
+      counters.wsErrors += 1
     }
-  }
-  return false
+    warn('tg-proxy', censorDomains(`[${label}] DC${dc}${mediaTag} CF worker failed: ${String(e)}`).slice(0, 300))
+  })
+  if (!conn) return false
+  info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> CF worker for ${fallbackDst}`)
+  counters.cf += 1
+  await runWsSession(io, conn.ws, relayInit, ctx, null, label, dc, isMedia, setup)
+  return true
 }
 
-async function tcpFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoCtx, label: string, dc: number, isMedia: boolean, dst: string, teardown: () => void): Promise<boolean> {
+async function runWsSession(
+  io: BridgeSocket, ws: RawWebSocket, relayInit: Buffer, ctx: CryptoCtx, splitter: MsgSplitter | null,
+  label: string, dc: number, isMedia: boolean, setup: ClientSetup
+): Promise<void> {
+  try {
+    await ws.sendInit(relayInit, setup.signal)
+    setup.ready()
+    await bridgeWs(io, ws, ctx, splitter, label, dc, isMedia, setup.signal)
+  } finally {
+    ws.destroy()
+  }
+}
+
+async function tcpFallback(io: BridgeSocket, relayInit: Buffer, ctx: CryptoCtx, label: string, dc: number, isMedia: boolean, dst: string, setup: ClientSetup): Promise<boolean> {
   const mediaTag = isMedia ? ' media' : ''
   info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> TCP fallback to ${dst}:443`)
+  let remote: net.Socket | undefined
+  const initSignal = AbortSignal.any([setup.signal, AbortSignal.timeout(TCP_FALLBACK_TIMEOUT_MS)])
+  const abort = (): void => { remote?.destroy() }
   try {
-    const remote = await connectTcp(dst, 443, TCP_FALLBACK_TIMEOUT_MS, activeHwm)
+    remote = await connectTcp(dst, 443, TCP_FALLBACK_TIMEOUT_MS, activeHwm, initSignal)
+    initSignal.addEventListener('abort', abort, { once: true })
+    initSignal.throwIfAborted()
+    await writeSocket(remote, relayInit)
+    initSignal.removeEventListener('abort', abort)
+    setup.ready()
     counters.tcpFallback += 1
-    remote.write(Buffer.from(relayInit))
-    // Same as CF-proxy above: the bridge must run to completion here.
-    await bridgeTcp(io, remote, ctx, teardown).catch(() => undefined)
+    await bridgeTcp(io, remote, ctx)
     return true
   } catch (e) {
+    setup.signal.throwIfAborted()
     warn('tg-proxy', `[${label}] TCP fallback to ${dst}:443 failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
     return false
+  } finally {
+    initSignal.removeEventListener('abort', abort)
+    remote?.destroy()
   }
 }
 
 /** Fallback chain: CF-worker → CF-proxy → direct TCP (mirrors `do_fallback`). */
 async function doFallback(
   io: BridgeSocket,
-  client: net.Socket,
   relayInit: Buffer,
   ctx: CryptoCtx,
   splitter: MsgSplitter | null,
@@ -2631,32 +2590,49 @@ async function doFallback(
   dc: number,
   isTestDc: boolean,
   isMedia: boolean,
+  setup: ClientSetup,
   transport?: { code: number | null }
 ): Promise<boolean> {
-  const teardown = (): void => destroyClient(client)
+  setup.signal.throwIfAborted()
   const ipTable = isTestDc ? TG_PROXY_DC_TEST_IPS : TG_PROXY_DC_FALLBACK_IPS
   const dst = ipTable[dc]
   if (activeWorkerDomains.length > 0 && dst) {
-    if (await cfWorkerFallback(io, relayInit, ctx, label, dc, isMedia, dst, teardown, isTestDc, transport)) return true
+    if (await cfWorkerFallback(io, relayInit, ctx, label, dc, isMedia, dst, setup, isTestDc, transport)) return true
   }
   if (cfEnabled && !isTestDc) {
-    if (await cfProxyFallback(io, relayInit, ctx, splitter, label, dc, isMedia, teardown, transport)) return true
+    if (await cfProxyFallback(io, relayInit, ctx, splitter, label, dc, isMedia, setup, transport)) return true
   }
   if (dst) {
-    if (await tcpFallback(io, relayInit, ctx, label, dc, isMedia, dst, teardown)) return true
+    if (await tcpFallback(io, relayInit, ctx, label, dc, isMedia, dst, setup)) return true
   }
   return false
 }
 
-async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
+async function handleClient(client: net.Socket, secret: Buffer, controller: AbortController): Promise<void> {
   counters.total += 1
   counters.active += 1
   let label = `${client.remoteAddress ?? '?'}:${client.remotePort ?? '?'}`
   client.setNoDelay(true)
-  const teardown = (): void => destroyClient(client)
-  // Bad handshakes linger (drain) so scanners hang; everything else is
-  // destroyed in `finally` (bridges already cleaned up — destroy is idempotent).
-  let linger = false
+  const { signal } = controller
+  const disconnected = (): void => controller.abort()
+  const bufferUntilReady = (): void => { /* retain any pipelined bytes in the socket */ }
+  const releaseSetup = (): void => {
+    client.removeListener('end', disconnected)
+    client.removeListener('readable', bufferUntilReady)
+  }
+  const beginSetup = (): void => {
+    client.once('end', disconnected)
+    client.on('readable', bufferUntilReady)
+  }
+  const setup: ClientSetup = {
+    signal,
+    ready() {
+      signal.throwIfAborted()
+      releaseSetup()
+    }
+  }
+  client.once('close', disconnected)
+  client.on('error', disconnected)
   try {
     if (activeProxyProtocol) {
       // Behind nginx/haproxy: consume the `PROXY TCP4/6 ...` line first.
@@ -2700,28 +2676,23 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
         if (!body) return
         const hello = Buffer.concat([first, rest, body])
         const verified = verifyClientHello(hello, secret)
-        if (!verified) {
-          // Foreign probe — relay to the masking domain like the real site.
-          linger = true
-          await proxyToMaskingDomain(client, hello, activeFakeTlsDomain, label)
+        if (!verified || !rememberClientHello(verified.clientRandom)) {
+          beginSetup()
+          await proxyToMaskingDomain(client, hello, activeFakeTlsDomain, label, setup)
           return
         }
         info('tg-proxy', `[${label}] FakeTLS handshake accepted`)
+        await writeSocket(client, buildServerHello(secret, verified.clientRandom, verified.sessionId))
         const session = new FakeTlsSession(client)
-        client.write(buildServerHello(secret, verified.clientRandom, verified.sessionId))
-        await waitDrain(client)
-        session.start()
         handshake = await session.readExactly(HANDSHAKE_LEN, CLIENT_INIT_TIMEOUT_MS).catch(() => null)
         if (!handshake) return
         io = session
       } else {
         // Plain HTTP against a masking listener → redirect to the real site.
-        linger = true
         try {
-          client.write(
+          await writeSocket(client,
             `HTTP/1.1 301 Moved Permanently\r\nLocation: https://${activeFakeTlsDomain}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`
           )
-          await waitDrain(client)
         } catch {
           /* ignore */
         }
@@ -2735,14 +2706,22 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
     if (!parsed) {
       counters.bad += 1
       warn('tg-proxy', `[${label}] bad handshake (wrong secret or proto)`)
-      // Drain like upstream so scanners hang instead of learning anything.
-      linger = true
-      client.resume()
-      setTimeout(() => {
-        if (!client.destroyed) destroyClient(client)
-      }, 5000).unref?.()
+      await new Promise<void>((resolve) => {
+        const timeout = setTimeout(done, 5000)
+        timeout.unref()
+        function done(): void {
+          clearTimeout(timeout)
+          client.removeListener('end', done)
+          client.removeListener('close', done)
+          resolve()
+        }
+        client.once('end', done)
+        client.once('close', done)
+        client.resume()
+      })
       return
     }
+    beginSetup()
     let dc = parsed.dcId
     const isTestDc = activeForceTestDc || dc >= 10000
     if (dc >= 10000) {
@@ -2765,7 +2744,7 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
     // sessions go straight to the CF-worker / CF-proxy / TCP fallbacks.
     const target = activeNoDirect ? undefined : (activeDcIps[dc] ?? TG_PROXY_DC_IPS[dc])
     const wsPath = isTestDc ? TG_PROXY_WS_PATH_TEST : TG_PROXY_WS_PATH
-    const now = Date.now()
+    const now = performance.now()
     let ws: RawWebSocket | null = null
     let directTransportCode: number | null = null
 
@@ -2794,10 +2773,11 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
         for (const domain of domains) {
           info('tg-proxy', `[${label}] DC${dc}${mediaTag} -> wss://${domain}${wsPath} via ${target}`)
           try {
-            ws = await RawWebSocket.connect(target, domain, timeout, wsPath, undefined, activeHwm > 0 ? activeHwm : undefined)
+            ws = await RawWebSocket.connect(target, domain, timeout, wsPath, undefined, activeHwm, true, signal)
             allRedirects = false
             break
           } catch (e) {
+            signal.throwIfAborted()
             const tcode = transportCodeFromHandshake(e)
             if (tcode !== null) {
               directTransportCode = tcode
@@ -2857,7 +2837,7 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
         splitter = null
       }
       const fallbackTransport: { code: number | null } = { code: null }
-      const ok = await doFallback(io, client, relayInit, ctx, splitter, label, dc, isTestDc, parsed.isMedia, fallbackTransport)
+      const ok = await doFallback(io, relayInit, ctx, splitter, label, dc, isTestDc, parsed.isMedia, setup, fallbackTransport)
       if (!ok) {
         // WS analogue of upstream v1.11.1: deliver the endpoint `-code`
         // so media loading continues instead of stalling on EOF.
@@ -2875,27 +2855,20 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
 
     counters.ws += 1
     wsPool.reportSuccess(dc, parsed.isMedia)
-    if (target) wsPool.scheduleRefill(dc, parsed.isMedia, target, wsDomains(dc, parsed.isMedia))
+    if (target && !signal.aborted) wsPool.scheduleRefill(dc, parsed.isMedia, target, wsDomains(dc, parsed.isMedia))
     let splitter: MsgSplitter | null = null
     try {
       splitter = new MsgSplitter(protoInt)
     } catch {
       splitter = null
     }
-    await ws.send(Buffer.from(relayInit))
-    await bridgeWs(io, ws, ctx, splitter, label, dc, parsed.isMedia, teardown)
+    await runWsSession(io, ws, relayInit, ctx, splitter, label, dc, parsed.isMedia, setup)
   } catch (e) {
-    err('tg-proxy', `[${label}] unexpected: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500))
+    if (!signal.aborted) err('tg-proxy', `[${label}] unexpected: ${e instanceof Error ? e.message : String(e)}`.slice(0, 500))
   } finally {
     counters.active = Math.max(0, counters.active - 1)
-    if (!linger) {
-      try {
-        if (!client.destroyed) client.destroy()
-      } catch {
-        /* ignore */
-      }
-      clients.delete(client)
-    }
+    releaseSetup()
+    client.destroy()
   }
 }
 
@@ -2907,21 +2880,31 @@ async function handleClient(client: net.Socket, secret: Buffer): Promise<void> {
  * Start the proxy listener. Resolves when the socket is bound.
  * @throws on invalid secret or when the port cannot be bound.
  */
-export async function startTgProxy(opts: TgProxyStartOptions): Promise<{ host: string; port: number }> {
+export function startTgProxy(opts: TgProxyStartOptions): Promise<{ host: string; port: number }> {
+  return queueLifecycle(() => startProxy(opts))
+}
+
+function queueLifecycle<T>(operation: () => Promise<T>): Promise<T> {
+  const result = lifecycle.then(operation)
+  lifecycle = result.catch(() => undefined)
+  return result
+}
+
+async function startProxy(opts: TgProxyStartOptions): Promise<{ host: string; port: number }> {
   const host = (opts.host ?? TG_PROXY_DEFAULT_HOST).trim() || TG_PROXY_DEFAULT_HOST
   const port = normalizeTgPort(opts.port)
   const secretHex = opts.secret.trim().toLowerCase()
   if (!isValidTgSecret(secretHex)) throw new Error('Invalid TG proxy secret — must be 32 hex characters')
   if (isTgProxyRunning()) {
     if (listenPort === port && listenHost === host) return { host, port }
-    await stopTgProxy()
+    await stopProxy()
   }
   const secret = Buffer.from(secretHex, 'hex')
   cfEnabled = opts.cfProxyEnabled !== false
   activeDcIps = { ...(opts.dcIps ?? {}) }
   activePoolSize = opts.poolSize === undefined ? WS_POOL_SIZE : Math.max(0, Math.min(32, Math.floor(opts.poolSize)))
   activeHwm = opts.highWaterMark !== undefined && opts.highWaterMark > 0 ? Math.floor(opts.highWaterMark) : 0
-  activeWorkerDomains = [...(opts.workerDomains ?? [])]
+  activeWorkerDomains = normalizeDomainEntries(opts.workerDomains).map((domain) => domain.toLowerCase())
   activeFakeTlsDomain = (opts.fakeTlsDomain ?? '').trim().toLowerCase()
   activeForceTestDc = opts.forceTestDc === true
   activeProxyProtocol = opts.proxyProtocol === true
@@ -2931,35 +2914,23 @@ export async function startTgProxy(opts: TgProxyStartOptions): Promise<{ host: s
   wsBlacklist.clear()
   dcFailUntil.clear()
   ipFailUntil.clear()
-  wsPool.clear()
-  cfWorkerPool.clear()
+  cfTimeoutUntil.clear()
+  cfTlsScore = 0
+  balancer.reset()
 
   const userCfDomains = [...(opts.cfDomains ?? [])]
-  if (userCfDomains.length > 0) {
-    // User domains win over the auto-refreshed pool (mirrors config.py).
-    balancer.updateDomainsList(userCfDomains)
-    if (cfRefreshTimer) {
-      clearInterval(cfRefreshTimer)
-      cfRefreshTimer = null
-    }
-  } else {
-    balancer.updateDomainsList(defaultCfProxyDomains())
-  }
-  if (cfEnabled && userCfDomains.length === 0) {
-    void refreshCfProxyDomains().catch(() => undefined)
-    if (cfRefreshTimer) clearInterval(cfRefreshTimer)
-    cfRefreshTimer = setInterval(() => {
-      void refreshCfProxyDomains().catch(() => undefined)
-    }, 3600 * 1000)
-    cfRefreshTimer.unref?.()
-  }
+  balancer.updateDomainsList(userCfDomains.length > 0 ? userCfDomains : defaultCfProxyDomains())
 
   const srv = net.createServer((client) => {
-    clients.add(client)
-    client.once('close', () => clients.delete(client))
-    void handleClient(client, secret).catch((e: unknown) => {
-      err('tg-proxy', `client handler failed: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300))
-    })
+    if (server !== srv) {
+      client.destroy()
+      return
+    }
+    const controller = new AbortController()
+    const task = handleClient(client, secret, controller)
+      .catch((e: unknown) => { err('tg-proxy', `client handler failed: ${String(e)}`.slice(0, 300)) })
+      .finally(() => clients.delete(client))
+    clients.set(client, { controller, task })
   })
   srv.on('error', (e: Error) => {
     lastError = e.message.slice(0, 300)
@@ -2983,6 +2954,13 @@ export async function startTgProxy(opts: TgProxyStartOptions): Promise<{ host: s
   startedAt = new Date().toISOString()
   lastError = null
   activeSecret = secretHex
+  if (cfEnabled && userCfDomains.length === 0) {
+    const controller = new AbortController()
+    cfRefreshController = controller
+    void refreshCfProxyDomains(controller)
+    cfRefreshTimer = setInterval(() => { void refreshCfProxyDomains(controller) }, 3600 * 1000)
+    cfRefreshTimer.unref()
+  }
   const linkHost = getLinkHost(listenHost)
   info('tg-proxy', `Listening on ${listenHost}:${listenPort} (secret ${secretHex.slice(0, 6)}…). Connect: ${buildTgLink(linkHost, listenPort, secretHex, activeFakeTlsDomain)}`)
   info(
@@ -2997,7 +2975,11 @@ export async function startTgProxy(opts: TgProxyStartOptions): Promise<{ host: s
     // With `noDirect` there is nothing to pre-warm for direct dials; worker
     // pool warmup (fallback dsts) still applies.
     if (!activeNoDirect) wsPool.warmup(targets)
-    cfWorkerPool.warmup(targets)
+    if (activeWorkerDomains.length > 0 && !activeForceTestDc) {
+      for (const [dc, dst] of Object.entries(TG_PROXY_DC_FALLBACK_IPS)) {
+        if (activeNoDirect || !targets[Number(dc)]) cfWorkerPool.scheduleRefill(Number(dc), dst, activeWorkerDomains)
+      }
+    }
   } catch {
     /* ignore */
   }
@@ -3005,36 +2987,33 @@ export async function startTgProxy(opts: TgProxyStartOptions): Promise<{ host: s
 }
 
 /** Stop the listener and drop all sessions (never throws). */
-export async function stopTgProxy(): Promise<void> {
-  if (cfRefreshTimer) {
-    clearInterval(cfRefreshTimer)
-    cfRefreshTimer = null
-  }
-  wsPool.clear()
-  cfWorkerPool.clear()
-  for (const c of [...clients]) {
-    try {
-      c.destroy()
-    } catch {
-      /* ignore */
-    }
-  }
-  clients.clear()
-  Object.assign(counters, freshCounters())
+export function stopTgProxy(): Promise<void> {
+  return queueLifecycle(stopProxy)
+}
+
+async function stopProxy(): Promise<void> {
   const srv = server
   server = null
   running = false
   startedAt = null
-  if (!srv) return
-  await new Promise<void>((resolve) => {
-    try {
-      srv.close(() => resolve())
-      setTimeout(resolve, 3000).unref?.()
-    } catch {
-      resolve()
-    }
+  const closed = new Promise<void>((resolve) => {
+    if (srv) srv.close(() => resolve())
+    else resolve()
   })
-  info('tg-proxy', 'Proxy stopped.')
+  if (cfRefreshTimer) {
+    clearInterval(cfRefreshTimer)
+    cfRefreshTimer = null
+  }
+  cfRefreshController?.abort()
+  cfRefreshController = null
+  const sessions = [...clients]
+  for (const [socket, { controller }] of sessions) {
+    controller.abort()
+    socket.destroy()
+  }
+  await Promise.all([closed, wsPool.clear(), cfWorkerPool.clear(), ...sessions.map(([, { task }]) => task)])
+  Object.assign(counters, freshCounters())
+  if (srv) info('tg-proxy', 'Proxy stopped.')
 }
 
 /** Snapshot for the renderer/tray. Never throws. */
