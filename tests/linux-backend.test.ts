@@ -8,9 +8,11 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { execFile } from 'node:child_process'
+import { promisify } from 'node:util'
 import { app } from 'electron'
 import {
   parseWfPorts,
+  buildLinuxTesterArgs,
   stripWfArgs,
   nftPortSet,
   buildNftSetupCommands,
@@ -24,6 +26,9 @@ import {
 } from '../src/main/linux-service'
 import { buildElevatedArgv, detectElevator } from '../src/main/linux-privilege'
 import { getPlatform } from '../src/main/platform'
+import { extractListFileRefs, materializeArgsForSpawn, stubContentForListFile } from '../src/main/strategy-parser'
+
+const execFileAsync = promisify(execFile)
 
 afterEach(() => {
   delete process.env.TEST_PLATFORM
@@ -55,6 +60,18 @@ describe('stripWfArgs', () => {
   it('drops Windows-only --wf-* tokens', () => {
     const out = stripWfArgs(['--wf-tcp=80,443', '--wf-udp=443', '--filter-tcp=80', '--dpi-desync=fake'])
     expect(out).toEqual(['--filter-tcp=80', '--dpi-desync=fake'])
+  })
+
+  it('translates Zapret 2 outbound ports to the Linux queue and keeps Lua args', () => {
+    const built = buildLinuxTesterArgs([
+      '--wf-tcp-out=80,443', '--wf-udp-out=443', '--wf-tcp-empty=1', '--lua-desync=multisplit:pos=1'
+    ])
+    expect(built).toMatchObject({ ok: true, tcp: '80,443', udp: '443' })
+    if (!built.ok) throw new Error(built.error)
+    expect(built.args).toContain('--fwmark=0x40000000')
+    expect(built.args).toContain('--qnum=220')
+    expect(built.args).toContain('--lua-desync=multisplit:pos=1')
+    expect(built.args.some((arg) => arg.startsWith('--wf-'))).toBe(false)
   })
 })
 
@@ -291,6 +308,8 @@ describe('bundled linux engine', () => {
   it('ships nfqws next to the windows binaries', () => {
     expect(fs.existsSync(path.join(bundledBin, 'nfqws'))).toBe(true)
     expect(fs.existsSync(path.join(bundledBin, 'winws.exe'))).toBe(true)
+    expect(fs.existsSync(path.join(bundledBin, 'nfqws2'))).toBe(true)
+    expect(fs.existsSync(path.join(bundledBin, 'winws2.exe'))).toBe(true)
   })
 
   it('bundled engine-version.txt looks like a release tag', () => {
@@ -298,17 +317,37 @@ describe('bundled linux engine', () => {
     expect(v).toMatch(/^v\d+/)
   })
 
-  it('bundled nfqws reports the bundled version (linux only)', async () => {
-    if (process.platform !== 'linux') return
-    const v = fs.readFileSync(path.join(bundledBin, 'engine-version.txt'), 'utf8').trim()
-    const out = await new Promise<string>((resolve, reject) => {
-      execFile(path.join(bundledBin, 'nfqws'), ['--version'], { timeout: 10000 }, (error, stdout, stderr) => {
-        if (error) reject(error)
-        else resolve(`${stdout}\n${stderr}`)
-      })
-    })
-    expect(out).toContain(v)
-  })
+  it.skipIf(process.platform !== 'linux' || process.arch !== 'x64')('loads the bundled strategies in nfqws2', async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zapret linux smoke '))
+    const binDir = path.join(tmp, 'bin')
+    const listsDir = path.join(tmp, 'lists')
+    const luaDir = path.join(tmp, 'lua')
+    const exe = path.join(binDir, 'nfqws2')
+    try {
+      for (const sub of ['bin', 'lists', 'lua']) {
+        fs.cpSync(path.join('bundled-assets', sub), path.join(tmp, sub), { recursive: true })
+      }
+      fs.chmodSync(exe, 0o755)
+      const version = fs.readFileSync(path.join(bundledBin, 'engine-version.txt'), 'utf8').trim()
+      const { stdout, stderr } = await execFileAsync(exe, ['--version'], { timeout: 10000 })
+      expect(stdout + stderr).toContain(version)
+      const strategiesDir = path.join('bundled-assets', 'strategies')
+      for (const file of fs.readdirSync(strategiesDir)) {
+        const strategy = JSON.parse(fs.readFileSync(path.join(strategiesDir, file), 'utf8'))
+        const raw = materializeArgsForSpawn(strategy.args, { binDir, listsDir, luaDir, gameTcp: '12', gameUdp: '12' })
+        for (const ref of extractListFileRefs(raw)) {
+          if (!fs.existsSync(ref)) fs.writeFileSync(ref, stubContentForListFile(ref))
+        }
+        const built = buildLinuxTesterArgs(raw)
+        if (!built.ok) throw new Error(`${file}: ${built.error}`)
+        // --user would try to change supplementary groups, which needs root even in a dry run.
+        const args = built.args.filter((arg) => !arg.startsWith('--user='))
+        await execFileAsync(exe, ['--dry-run', ...args], { cwd: tmp, timeout: 10000 })
+      }
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true })
+    }
+  }, 20000)
 })
 
 describe('ensureDataDirSeeded engine binaries per platform', () => {
@@ -329,14 +368,16 @@ describe('ensureDataDirSeeded engine binaries per platform', () => {
         ensureDataDirSeeded()
         const bin = path.join(appData, 'zapret-gui', 'data', 'bin')
         expect(fs.existsSync(path.join(bin, 'nfqws'))).toBe(true)
+        expect(fs.existsSync(path.join(bin, 'nfqws2'))).toBe(true)
         expect(fs.existsSync(path.join(bin, 'winws.exe'))).toBe(false)
+        expect(fs.existsSync(path.join(bin, 'winws2.exe'))).toBe(false)
         expect(fs.existsSync(path.join(bin, 'WinDivert64.sys'))).toBe(false)
         // Shared fakes still seed.
         expect(fs.existsSync(path.join(bin, 'tls_clienthello_www_google_com.bin'))).toBe(true)
         try {
-          fs.accessSync(path.join(bin, 'nfqws'), fs.constants.X_OK)
+          fs.accessSync(path.join(bin, 'nfqws2'), fs.constants.X_OK)
         } catch {
-          expect.unreachable('seeded nfqws must be executable')
+          expect.unreachable('seeded nfqws2 must be executable')
         }
       } finally {
         getAppPath.mockRestore()
@@ -365,7 +406,9 @@ describe('ensureDataDirSeeded engine binaries per platform', () => {
         ensureDataDirSeeded()
         const bin = path.join(appData, 'zapret-gui', 'data', 'bin')
         expect(fs.existsSync(path.join(bin, 'winws.exe'))).toBe(true)
+        expect(fs.existsSync(path.join(bin, 'winws2.exe'))).toBe(true)
         expect(fs.existsSync(path.join(bin, 'nfqws'))).toBe(false)
+        expect(fs.existsSync(path.join(bin, 'nfqws2'))).toBe(false)
       } finally {
         getAppPath.mockRestore()
         getPath.mockRestore()
@@ -384,6 +427,7 @@ describe('NFQWS_MATCH_PATTERN', () => {
     const re = new RegExp(NFQWS_MATCH_PATTERN)
     expect(re.test('/home/u/.config/zapret-gui/data/bin/nfqws --daemon --qnum=220')).toBe(true)
     expect(re.test('nfqws --daemon')).toBe(true)
+    expect(re.test('/opt/zapret2/nfqws2 --daemon')).toBe(true)
     expect(re.test('sudo -n /opt/x/bin/nfqws --daemon')).toBe(true)
     expect(re.test('vim nfqws-notes.txt')).toBe(false)
     expect(re.test('man nfqws')).toBe(false)

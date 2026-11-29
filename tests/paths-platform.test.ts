@@ -69,9 +69,11 @@ describe('platform overrides', () => {
 
   it('engineBinaryName follows platform', () => {
     process.env.TEST_PLATFORM = 'linux'
-    expect(engineBinaryName()).toBe('nfqws')
+    expect(engineBinaryName()).toBe('nfqws2')
+    expect(engineBinaryName(false)).toBe('nfqws')
     process.env.TEST_PLATFORM = 'win32'
-    expect(engineBinaryName()).toBe('winws.exe')
+    expect(engineBinaryName()).toBe('winws2.exe')
+    expect(engineBinaryName(false)).toBe('winws.exe')
   })
 })
 

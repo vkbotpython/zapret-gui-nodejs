@@ -1,9 +1,10 @@
 /**
  * Platform helpers: single place that knows which OS we run on.
- * Windows keeps the legacy `winws.exe + WinDivert + SCM service` stack,
- * Linux uses `nfqws + nftables` (see `linux-service.ts`).
+ * Windows uses WinDivert and SCM; Linux uses NFQUEUE and nftables.
  * @module main/platform
  */
+
+import { NFQWS2_BIN, NFQWS_BIN, WINWS2_EXE, WINWS_EXE } from '../shared/constants'
 
 export type AppPlatform = 'win32' | 'linux' | 'other'
 
@@ -25,7 +26,8 @@ export function isLinux(): boolean {
   return getPlatform() === 'linux'
 }
 
-/** Engine binary name for the current platform. */
-export function engineBinaryName(): 'winws.exe' | 'nfqws' {
-  return isLinux() ? 'nfqws' : 'winws.exe'
+/** Engine binary name for the current platform and strategy generation. */
+export function engineBinaryName(zapret2 = true): string {
+  if (isLinux()) return zapret2 ? NFQWS2_BIN : NFQWS_BIN
+  return zapret2 ? WINWS2_EXE : WINWS_EXE
 }

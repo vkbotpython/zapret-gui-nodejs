@@ -34,7 +34,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "lint": "tsc --noEmit -p tsconfig.json && echo OK",
-    "generate:strategies": "node scripts/generate-strategies.mjs",
+    "generate:strategies": "node --experimental-strip-types scripts/generate-strategies.mjs",
     "icon": "node scripts/make-icon.mjs",
     "postinstall": "electron-builder install-app-deps"
   },

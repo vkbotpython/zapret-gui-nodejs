@@ -2,34 +2,23 @@
  * Parser for zapret `.bat` strategy files.
  *
  * Mirrors the parsing logic of `service.bat :service_install`:
- * - finds the line containing `winws.exe`,
+ * - finds the line invoking `winws.exe` or `winws2.exe`,
  * - joins `^` continuations,
  * - tokenizes respecting double quotes,
- * - rewrites `%BIN%`/`%~dp0bin\` → `<BIN>`, `%LISTS%` → `<LISTS>`,
+ * - rewrites `%BIN%`/`%~dp0bin\` → `<BIN>`, `%LISTS%` → `<LISTS>`, `%LUA%` → `<LUA>`,
  *   `%GameFilterTCP%` → `<GAME_TCP>`, `%GameFilterUDP%` → `<GAME_UDP>`
  *   placeholders (the GUI substitutes real paths / filter values at apply time).
  * @module main/strategy-parser
  */
 import type { ParsedStrategy, Strategy } from '../shared/types'
 
-/** Known `--dpi-desync=` method names (for descriptions / UI badges). */
-const KNOWN_METHODS = [
-  'fake',
-  'fakedsplit',
-  'multisplit',
-  'multidisorder',
-  'multisplit_ovl',
-  'hostfakesplit',
-  'syndata',
-  'split',
-  'split2',
-  'disorder',
-  'disorder2',
-  'fake_unknown',
-  'udplen',
-  'ipfrag',
-  'tcpfrag'
-]
+const CHDIR_OPTION = /^"?--chdir(?:=|"?$)/i
+const ZAPRET2_OPTION = /^"?--(?:lua-init|lua-desync|template|import|payload|blob|wf-(?:tcp|udp)-(?:in|out))=/i
+
+/** The two engine generations use different command-line grammars. */
+export function usesZapret2(args: string[]): boolean {
+  return args.some((arg) => ZAPRET2_OPTION.test(arg) || CHDIR_OPTION.test(arg))
+}
 
 /**
  * Split a command line into tokens, honouring double quotes.
@@ -70,6 +59,8 @@ export function substitutePlaceholders(token: string): string {
     .replace(/%~dp0bin\\/gi, '<BIN>/')
     .replace(/%LISTS%/gi, '<LISTS>/')
     .replace(/%~dp0lists\\/gi, '<LISTS>/')
+    .replace(/%LUA%/gi, '<LUA>/')
+    .replace(/%~dp0lua\\/gi, '<LUA>/')
     .replace(/%~dp0/gi, '<ROOT>/')
     .replace(/%GameFilterTCP%/gi, '<GAME_TCP>')
     .replace(/%GameFilterUDP%/gi, '<GAME_UDP>')
@@ -102,15 +93,16 @@ export function extractWinwsArgs(content: string): { args: string[]; warnings: s
   }
   if (acc.trim()) joined.push(acc)
 
-  // 2. find first line mentioning winws.exe
-  const idx = joined.findIndex((l) => l.toLowerCase().includes('winws.exe'))
+  // Skip comments and assignments that only mention the binary name.
+  const invocation = /\bwinws2?\.exe"?(?=\s+(?:--|$)|$)/i
+  const idx = joined.findIndex((line) => !/^\s*(?:::|@?rem\b|@?set\s)/i.test(line) && invocation.test(line))
   if (idx === -1) {
-    return { args: [], warnings: ['winws.exe invocation not found in .bat file'] }
+    return { args: [], warnings: ['winws.exe or winws2.exe invocation not found in .bat file'] }
   }
 
   // 3. take everything after `winws.exe"` (or winws.exe) on that line + following joined lines
   const first = joined[idx]
-  const m = first.match(/winws\.exe"?\s*/i)
+  const m = first.match(invocation)
   let tail = m ? first.slice(first.indexOf(m[0]) + m[0].length) : ''
   for (let i = idx + 1; i < joined.length; i++) {
     const l = joined[i].trim()
@@ -124,22 +116,23 @@ export function extractWinwsArgs(content: string): { args: string[]; warnings: s
     .map((t) => t.trim())
     .filter((t) => t.length > 0 && t !== '^' && t !== '^^')
 
-  if (rawTokens.length === 0) warnings.push('No arguments found after winws.exe')
+  if (rawTokens.length === 0) warnings.push('No arguments found after the engine executable')
 
   const args = rawTokens.map(substitutePlaceholders)
   return { args, warnings }
 }
 
-/** Detect `--dpi-desync=` methods referenced by the strategy. */
+/** Detect native desync methods and Zapret 2 Lua functions. */
 export function detectDesyncMethods(args: string[]): string[] {
   const found = new Set<string>()
   for (const a of args) {
+    const lua = a.match(/^--lua-desync=([^: "']+)/i)
+    if (lua) found.add(lua[1].toLowerCase())
     const mm = a.match(/--dpi-desync=([^ "']+)/)
     if (mm) {
       for (const part of mm[1].split(',')) {
         const name = part.trim().toLowerCase()
-        if (KNOWN_METHODS.includes(name)) found.add(name)
-        else if (name) found.add(name)
+        if (name) found.add(name)
       }
     }
   }
@@ -155,11 +148,13 @@ export function describeStrategy(name: string, methods: string[], args: string[]
   if (has('fakedsplit')) parts.push('fakedsplit')
   if (has('hostfakesplit')) parts.push('hostfakesplit (Google)')
   if (has('syndata')) parts.push('syndata')
-  if (/--dpi-desync-fake-quic=/.test(args.join(' '))) parts.push('fake QUIC')
-  if (/fake-tls-mod=rnd/.test(args.join(' '))) parts.push('auto fake TLS (SNI www.google.com)')
-  else if (/--dpi-desync-fake-tls=/.test(args.join(' '))) parts.push('fake TLS')
-  if (/filter-l7=discord/.test(args.join(' '))) parts.push('фильтр Discord voice/STUN')
-  if (/--filter-tcp=%?<GAME_TCP>/.test(args.join(' ').replace('<GAME_TCP>', '%<GAME_TCP>'))) parts.push('game-фильтр')
+  if (has('wssize', 'wssize_compensate')) parts.push('wssize')
+  const joined = args.join(' ')
+  if (/--dpi-desync-fake-quic=|--lua-desync=fake:blob=quic_/.test(joined)) parts.push('fake QUIC')
+  if (/(?:fake-tls-mod|tls_mod)=rnd/.test(joined)) parts.push('auto fake TLS (SNI www.google.com)')
+  else if (/--dpi-desync-fake-tls=|--lua-desync=fake:blob=tls_/.test(joined)) parts.push('fake TLS')
+  if (/filter-l7=(?:discord|stun)/.test(joined)) parts.push('фильтр Discord voice/STUN')
+  if (/--filter-tcp=<GAME_TCP>/.test(joined)) parts.push('game-фильтр')
   if (name.toUpperCase().includes('EXP')) parts.push('экспериментальная')
   if (parts.length === 0) return 'Пользовательская стратегия'
   return parts.join(' + ')
@@ -190,17 +185,23 @@ export function parseBatContent(content: string, fileName: string): ParsedStrate
  */
 export function materializeArgs(
   args: string[],
-  opts: { binDir: string; listsDir: string; gameTcp: string; gameUdp: string }
+  opts: { binDir: string; listsDir: string; luaDir?: string; gameTcp: string; gameUdp: string }
 ): string[] {
-  return args.map((a) =>
+  const materialized = args.map((a) =>
     a
       .split('<BIN>').join(opts.binDir)
       .split('<LISTS>').join(opts.listsDir)
+      .split('<LUA>').join(opts.luaDir ?? '<LUA>')
       .split('<GAME_TCP>').join(opts.gameTcp)
       .split('<GAME_UDP>').join(opts.gameUdp)
       .split('<GAME>').join(opts.gameTcp)
       .split('<ROOT>').join(opts.binDir)
   )
+  // The upstream blobs.lua resolves payloads relative to the engine directory.
+  // A Windows service otherwise inherits System32, and Linux may inherit /.
+  return usesZapret2(args) && !args.some((arg) => CHDIR_OPTION.test(arg))
+    ? ['--chdir', ...materialized]
+    : materialized
 }
 
 /** Quote an argument if it contains spaces/cmd-metachars and is not already quoted. */
@@ -225,7 +226,7 @@ export function quoteArg(arg: string): string {
  */
 export function materializeArgsForSpawn(
   args: string[],
-  opts: { binDir: string; listsDir: string; gameTcp: string; gameUdp: string }
+  opts: Parameters<typeof materializeArgs>[1]
 ): string[] {
   return materializeArgs(args, opts).map((a) => a.replace(/"/g, ''))
 }

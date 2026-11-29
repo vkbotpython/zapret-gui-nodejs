@@ -21,10 +21,10 @@ import os from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { Strategy, ConfigTestMode, ConfigTesterAnalyticsRow, ConfigTesterEvent, ServiceState } from '../shared/types'
 import { run, runCmd, runPowershell, isAdmin, killPidTree } from './exec'
-import { queryServiceState, isProcessRunning, resolveGameFilterPorts, ensureListFilesExist } from './service-manager'
-import { materializeArgsForSpawn } from './strategy-parser'
-import { isLinux } from './platform'
-import { WINWS_EXE, WINDIVERT_SERVICE } from '../shared/constants'
+import { queryServiceState, isWinwsRunning, resolveGameFilterPorts, ensureListFilesExist } from './service-manager'
+import { materializeArgsForSpawn, usesZapret2 } from './strategy-parser'
+import { engineBinaryName, isLinux } from './platform'
+import { WINWS_IMAGES, WINDIVERT_SERVICE } from '../shared/constants'
 
 export type { ConfigTestMode } from '../shared/types'
 export type AnalyticsRow = ConfigTesterAnalyticsRow
@@ -150,7 +150,6 @@ export function hostOf(urlStr: string): string {
     return urlStr.replace(/^https?:\/\//i, '').replace(/\/.*$/, '')
   }
 }
-
 /** Load targets from `utils/targets.txt` with built-in fallback. */
 export function loadTargets(utilsDir: string): ConfigTestTarget[] {
   try {
@@ -507,10 +506,12 @@ interface WinwsSnapshotEntry {
   args: string
 }
 
+const WINWS_PROCESS_FILTER = WINWS_IMAGES.map((image) => `Name='${image}'`).join(' OR ')
+
 async function getWinwsSnapshot(): Promise<WinwsSnapshotEntry[]> {
   try {
     const r = await runPowershell(
-      `(Get-CimInstance Win32_Process -Filter "Name='winws.exe'" -ErrorAction SilentlyContinue | Select-Object ProcessId,CommandLine,ExecutablePath | ConvertTo-Json -Compress -ErrorAction SilentlyContinue)`,
+      `(Get-CimInstance Win32_Process -Filter "${WINWS_PROCESS_FILTER}" -ErrorAction SilentlyContinue | Select-Object ProcessId,CommandLine,ExecutablePath | ConvertTo-Json -Compress -ErrorAction SilentlyContinue)`,
       10000
     )
     const raw = (r.stdout ?? '').trim()
@@ -549,7 +550,7 @@ async function restoreWinwsSnapshot(snapshot: WinwsSnapshotEntry[], emit: (e: Co
   emit({ kind: 'log', level: 'info', text: 'Restoring previously running winws instances...' })
   let current = ''
   try {
-    current = (await runPowershell(`(Get-CimInstance Win32_Process -Filter "Name='winws.exe'" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine) -join "\n"`, 8000)).stdout
+    current = (await runPowershell(`(Get-CimInstance Win32_Process -Filter "${WINWS_PROCESS_FILTER}" -ErrorAction SilentlyContinue | Select-Object -ExpandProperty CommandLine) -join "\n"`, 8000)).stdout
   } catch {
     current = ''
   }
@@ -619,7 +620,7 @@ async function killWinws(): Promise<void> {
     }
     return
   }
-  await runCmd('taskkill /IM winws.exe /F >nul 2>&1', 8000)
+  await runCmd(`taskkill ${WINWS_IMAGES.map((image) => `/IM ${image}`).join(' ')} /F >nul 2>&1`, 8000)
 }
 
 async function isEngineProcessRunning(): Promise<boolean> {
@@ -631,7 +632,7 @@ async function isEngineProcessRunning(): Promise<boolean> {
       return false
     }
   }
-  return isProcessRunning(WINWS_EXE)
+  return isWinwsRunning()
 }
 
 async function waitWinwsReady(
@@ -808,8 +809,7 @@ export async function runConfigTests(opts: RunConfigTestsOptions): Promise<{ bes
   } else if ((await queryServiceState('zapret')) !== 'NOT_INSTALLED') {
     throw new Error("Windows service 'zapret' is installed — remove the service before running tests")
   }
-  const exe = onLinux ? await resolveLinuxTesterExe(binDir) : path.join(binDir, WINWS_EXE)
-  if (!onLinux && !fs.existsSync(exe)) throw new Error(`winws.exe not found in ${binDir}`)
+  const linuxSvc = onLinux ? await import('./linux-service') : null
 
   healLeftoverFlag(dataDir, listsDir)
 
@@ -880,15 +880,21 @@ export async function runConfigTests(opts: RunConfigTestsOptions): Promise<{ bes
       emit({ kind: 'progress', completed, total: strategies.length, current: s.name })
       await killWinws()
 
-      const rawArgs = materializeArgsForSpawn(s.args, { binDir, listsDir, gameTcp: tcp, gameUdp: udp })
-      const linuxSvc = onLinux ? await import('./linux-service') : null
+      const zapret2 = usesZapret2(s.args)
+      const engine = engineBinaryName(zapret2)
+      const exe = linuxSvc ? linuxSvc.resolveNfqwsPath(dataDir, zapret2) : path.join(binDir, engine)
+      if (!linuxSvc && !fs.existsSync(exe)) {
+        emit({ kind: 'log', level: 'error', text: `Engine not found: ${exe} (${s.name}). Skipping...` })
+        continue
+      }
+      const rawArgs = materializeArgsForSpawn(s.args, { binDir, listsDir, luaDir: path.join(dataDir, 'lua'), gameTcp: tcp, gameUdp: udp })
       // Linux: nfqws only sees packets via NFQUEUE, so every strategy needs
       // its own nftables rules (parsed from --wf-* like the install flow)
       // plus --qnum/--fwmark pointing at them. --wf-* themselves are
       // Windows-only and stripped; --user drops root to the desktop user.
       let args = rawArgs
       if (onLinux && linuxSvc) {
-        const built = linuxSvc.buildLinuxTesterArgs(rawArgs)
+        const built = linuxSvc.buildLinuxTesterArgs(rawArgs, zapret2)
         if (!built.ok) {
           emit({ kind: 'log', level: 'error', text: `Strategy failed to start: ${s.name} (${built.error}). Skipping...` })
           continue
@@ -1128,21 +1134,5 @@ export function abortActiveChild(): void {
         runPrivileged('pkill', ['-f', NFQWS_MATCH_PATTERN], 8000).catch(() => undefined)
       })
     })
-  }
-}
-
-/** Resolve the Linux tester binary (data/bin/nfqws or PATH fallback). */
-async function resolveLinuxTesterExe(binDir: string): Promise<string> {
-  const local = path.join(binDir, 'nfqws')
-  try {
-    if (fs.existsSync(local)) return local
-  } catch {
-    /* fall through */
-  }
-  try {
-    const { resolveNfqwsPath } = await import('./linux-service')
-    return resolveNfqwsPath(path.dirname(binDir))
-  } catch {
-    return 'nfqws'
   }
 }

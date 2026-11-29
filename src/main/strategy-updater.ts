@@ -9,9 +9,9 @@ import path from 'node:path'
 import https from 'node:https'
 import { execFile } from 'node:child_process'
 import { app } from 'electron'
-import { URLS, UPSTREAM_BRANCH, ENGINE_WIN64_DIR, ENGINE_FAKES_DIR, ENGINE_BIN_FILES, ENGINE_VERSION_FILE, WINDOWS_ONLY_BIN_FILES, LINUX_ONLY_BIN_FILES } from '../shared/constants'
+import { URLS, UPSTREAM_BRANCH, ENGINE_REPO, ENGINE_WIN64_DIR, ENGINE_FAKES_DIR, ENGINE_BIN_FILES, ENGINE_VERSION_FILE, NFQWS2_BIN, WINWS2_EXE, WINDOWS_ONLY_BIN_FILES, LINUX_ONLY_BIN_FILES } from '../shared/constants'
 import type { DownloadProgress, EngineRelease, EngineVersionInfo, UpdateInfo } from '../shared/types'
-import { getListsDir, getStrategiesDir, getBinDir, getUtilsDir, getBundledAssetsDir } from './paths'
+import { getListsDir, getBinDir, getUtilsDir, getBundledAssetsDir } from './paths'
 import { parseBatContent } from './strategy-parser'
 import { isLinux } from './platform'
 import { getIPSetMode, setIPSetMode } from './service-manager'
@@ -140,24 +140,28 @@ export function downloadFile(url: string, dest: string, onProgress?: ProgressCb,
   })
 }
 
-/** Compare `X.Y.Z` versions (leading `v` tolerated). Returns 1 if a > b, -1 if a < b, 0 if equal. */
+const RELEASE_VERSION_PATTERN = /^v?(\d+(?:\.\d+)*)(?:-([a-z0-9.-]+))?$/i
+
+/** Compare release tags, including Flowseal's `-rcN` prereleases. */
 export function compareVersions(a: string, b: string): number {
-  // GitHub tags sometimes arrive as `v1.10.2`: without stripping, `Number('v1')`
-  // is NaN and every comparison silently returns 0.
-  const pa = a.trim().replace(/^[vV]/, '').split('.').map(Number)
-  const pb = b.trim().replace(/^[vV]/, '').split('.').map(Number)
+  const aa = RELEASE_VERSION_PATTERN.exec(a.trim())
+  const bb = RELEASE_VERSION_PATTERN.exec(b.trim())
+  if (!aa || !bb) return 0
+  const pa = aa[1].split('.').map(Number)
+  const pb = bb[1].split('.').map(Number)
   for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
     const x = pa[i] ?? 0
     const y = pb[i] ?? 0
     if (x > y) return 1
     if (x < y) return -1
   }
-  return 0
+  if (!aa[2] || !bb[2]) return Number(!aa[2]) - Number(!bb[2])
+  return Math.sign(aa[2].localeCompare(bb[2], 'en', { numeric: true }))
 }
 
 /**
  * Local zapret *data* version shipped with the app
- * (`bundled-assets/service/version.txt`, mirrors upstream `.service/version.txt`).
+ * (`bundled-assets/service/version.txt`, records the upstream release tag).
  * NOTE: this is intentionally not the app version from package.json —
  * the two evolve independently.
  */
@@ -171,12 +175,17 @@ export function getBundledZapretVersion(): string {
   return '0.0.0'
 }
 
-/** Fetch upstream version.txt and compare with the bundled zapret data version. */
+/** Compare with published Flowseal tags, including release candidates. */
 export async function checkZapretUpdates(): Promise<UpdateInfo> {
   const localVersion = getBundledZapretVersion()
   let remoteVersion: string | null = null
   try {
-    remoteVersion = (await fetchText(URLS.versionTxt)).trim()
+    const releases = JSON.parse(await fetchText(URLS.releasesApi)) as Array<{ tag_name?: unknown; draft?: boolean }>
+    for (const release of releases) {
+      const tag = release?.tag_name
+      if (release?.draft || typeof tag !== 'string' || !RELEASE_VERSION_PATTERN.test(tag)) continue
+      if (!remoteVersion || compareVersions(tag, remoteVersion) > 0) remoteVersion = tag
+    }
   } catch {
     remoteVersion = null
   }
@@ -651,14 +660,12 @@ export async function getBranchHeadSha(): Promise<string | null> {
 }
 
 /**
- * Download the upstream branch snapshot, back up current lists/utils/
- * strategies (+ `bin/*.bin` fakes) into `data/_backup/<timestamp>`,
- * extract the archive via PowerShell `Expand-Archive`, then refresh
- * strategies + lists/utils + fake payloads.
+ * Download the upstream branch snapshot and refresh the strategies, lists,
+ * targets, Lua scripts and fake payloads after backing up the current pack.
  *
  * Executables are deliberately never touched here: `bin/winws.exe`,
  * `WinDivert.*`, `cygwin1.dll`, `nfqws`, … are owned exclusively by the
- * pinned bol-van/zapret engine updater (`updateEngineToTag`). A strategy
+ * pinned bol-van/zapret2 engine updater (`updateEngineToTag`). A strategy
  * refresh must not silently replace the engine with whatever happens to
  * sit on Flowseal `main`.
  * Emits 0..100 progress through `onProgress`.
@@ -684,7 +691,7 @@ export async function updateStrategiesFromGithub(
 
   const backupDir = path.join(dataDir, '_backup', new Date().toISOString().replace(/[:.]/g, '-'))
   fs.mkdirSync(backupDir, { recursive: true })
-  for (const sub of ['lists', 'utils', 'strategies']) {
+  for (const sub of ['lists', 'utils', 'lua', 'strategies']) {
     const src = path.join(dataDir, sub)
     if (fs.existsSync(src)) {
       await copyRecursive(src, path.join(backupDir, sub))
@@ -704,19 +711,37 @@ export async function updateStrategiesFromGithub(
 
   // GitHub zips nest everything under one top-level folder.
   const root = singleChildDir(extractDir) ?? extractDir
+  const strategies = fs.readdirSync(root, { withFileTypes: true })
+    .filter((entry) => entry.isFile() && /^general.*\.bat$/i.test(entry.name))
+    .map(({ name }) => {
+      const { strategy, warnings } = parseBatContent(fs.readFileSync(path.join(root, name), 'utf8'), name)
+      if (warnings.length > 0) throw new Error(`${name}: ${warnings.join('; ')}`)
+      for (const arg of strategy.args) {
+        const lua = /^--lua-init=@<LUA>\/(.+)$/i.exec(arg.replace(/"/g, ''))
+        if (lua && !fs.existsSync(path.join(root, 'lua', lua[1]))) {
+          throw new Error(`${name}: missing Lua script ${lua[1]}`)
+        }
+      }
+      return strategy
+    })
+  if (strategies.length === 0) throw new Error('No strategies found in the upstream snapshot')
   const filesUpdated: string[] = []
 
-  // 1. copy lists + utils + bin/*.bin fakes (only changed files → hash compare).
+  // 1. Copy lists, targets, Lua files and fake payloads before installing strategies.
   // Executables are never synced here (see isStrategyManagedBinFile):
   // winws.exe / WinDivert / cygwin / nfqws belong to the pinned engine.
-  for (const sub of ['lists', 'utils']) {
+  for (const sub of ['lists', 'utils', 'lua']) {
     const srcDir = path.join(root, sub)
     if (!fs.existsSync(srcDir)) continue
     const destDir = path.join(dataDir, sub)
+    const hasIpset = sub === 'lists' && fs.existsSync(path.join(destDir, 'ipset-all.txt'))
     for (const f of walkFiles(srcDir)) {
       const relP = path.relative(srcDir, f)
       // Never clobber user lists.
       if (sub === 'lists' && /-user\.txt$/i.test(relP)) continue
+      if (hasIpset && /^ipset-all\.txt(?:\.backup)?$/i.test(relP)) continue
+      if (sub === 'utils' && relP !== 'targets.txt') continue
+      if (sub === 'lua' && !relP.endsWith('.lua')) continue
       const dest = path.join(destDir, relP)
       if (!fs.existsSync(dest) || !filesEqual(f, dest)) {
         fs.mkdirSync(path.dirname(dest), { recursive: true })
@@ -744,19 +769,10 @@ export async function updateStrategiesFromGithub(
     }
   }
 
-  // 2. refresh strategies/*.json from *.bat at archive root
-  let batFiles: string[]
-  try {
-    batFiles = fs.readdirSync(root).filter((f) => f.toLowerCase().endsWith('.bat') && !/^service/i.test(f))
-  } catch (e) {
-    throw new Error(`Strategy snapshot is empty or unreadable: ${e instanceof Error ? e.message : String(e)}`)
-  }
-  const stratDir = getStrategiesDir()
+  // 2. Refresh strategies/*.json after their required files are in place.
+  const stratDir = path.join(dataDir, 'strategies')
   fs.mkdirSync(stratDir, { recursive: true })
-  for (const bat of batFiles) {
-    const content = fs.readFileSync(path.join(root, bat), 'utf8')
-    const { strategy } = parseBatContent(content, bat)
-    strategy.origin = 'bundled'
+  for (const strategy of strategies) {
     const dest = path.join(stratDir, `${strategy.id}.json`)
     // Never clobber a user-imported strategy that happens to share the id —
     // it would be silently lost on every update.
@@ -775,6 +791,7 @@ export async function updateStrategiesFromGithub(
 
   onProgress?.({ percent: 100, transferred: 0, total: null })
   fs.rmSync(zipPath, { force: true })
+  fs.rmSync(extractDir, { recursive: true, force: true })
   say(`Updated ${filesUpdated.length} files from ${tag}.`)
   return { tag, filesUpdated, backupDir }
 }
@@ -921,9 +938,8 @@ function filesEqual(a: string, b: string): boolean {
 }
 
 /**
- * DPI engine (bol-van/zapret) releases: versioned assets with Windows
- * `winws.exe` binaries (`binaries/windows-x86_64/` inside
- * `zapret-<tag>.zip`). Unlike the Flowseal data snapshot above, engine
+ * DPI engine (bol-van/zapret2) releases: versioned assets with Windows
+ * and Linux binaries inside `zapret2-<tag>.zip`. Unlike the Flowseal snapshot, engine
  * releases are version-pinned so the user can manually install any tag.
  */
 
@@ -983,7 +999,7 @@ export function parseEngineReleases(json: unknown, limit = 20): EngineRelease[] 
     if (typeof item !== 'object' || item === null) continue
     const tag = typeof item.tag_name === 'string' ? item.tag_name.trim() : ''
     if (!isValidEngineTag(tag)) continue
-    const expectedAsset = `zapret-${tag}.zip`
+    const expectedAsset = `${ENGINE_REPO}-${tag}.zip`
     let zipUrl: string | null = null
     if (Array.isArray(item.assets)) {
       for (const a of item.assets as Array<{ name?: unknown; browser_download_url?: unknown }>) {
@@ -1018,7 +1034,7 @@ export function parseEngineReleases(json: unknown, limit = 20): EngineRelease[] 
   return out
 }
 
-/** List bol-van/zapret releases (newest first). Throws on network errors. */
+/** List bol-van/zapret2 releases (newest first). Throws on network errors. */
 export async function listEngineReleases(limit = 20): Promise<EngineRelease[]> {
   const raw = await fetchText(URLS.engineReleasesApi, 20000)
   let parsed: unknown
@@ -1078,9 +1094,9 @@ function runBestEffort(cmd: string, args: string[], timeoutMs: number): Promise<
 
 /**
  * Install engine binaries for a pinned release tag into `data/bin/`:
- * downloads `zapret-<tag>.zip`, backs up current `bin/` into
- * `data/_backup/<timestamp>/bin`, then copies the allowlisted Windows
- * x64 binaries + refreshes overlapping `.bin` fakes (never deletes
+ * downloads `zapret2-<tag>.zip`, backs up current `bin/` into
+ * `data/_backup/<timestamp>/bin`, then copies the platform's x64 engine
+ * binaries and refreshes overlapping `.bin` fakes (never deletes
  * Flowseal-specific files, never touches `ACTIVE_*`).
  * Emits 0..100 progress through `onProgress`.
  */
@@ -1095,22 +1111,6 @@ export async function updateEngineToTag(
   const say = (t: string): void => {
     onLog?.(t)
   }
-  // winws.exe is locked while the service runs — quiesce best-effort so the
-  // copy below does not fail with EBUSY/EPERM (user restarts it afterwards).
-  say(`Stopping zapret service before engine update (if running)...`)
-  if (isLinux()) {
-    try {
-      const { runPrivileged } = await import('./linux-privilege')
-      const { NFQWS_MATCH_PATTERN } = await import('./linux-service')
-      await runPrivileged('pkill', ['-f', NFQWS_MATCH_PATTERN], 10000).catch(() => undefined)
-    } catch {
-      /* best-effort */
-    }
-  } else {
-    await runBestEffort('net.exe', ['stop', 'zapret'], 20000)
-    await runBestEffort('taskkill.exe', ['/IM', 'winws.exe', '/F'], 10000)
-  }
-
   const zipUrl = engineAssetUrl(cleanTag)
   say(`Downloading zapret engine ${cleanTag} ...`)
   const safeTag = cleanTag.replace(/[\\/:"*?<>|]/g, '_')
@@ -1134,17 +1134,26 @@ export async function updateEngineToTag(
   await expandArchive(zipPath, extractDir)
   onProgress?.({ percent: 75, transferred: 0, total: null })
 
-  if (isLinux()) {
-    return installLinuxEngine(extractDir, dataBin, backupDir, cleanTag, say, onProgress)
+  const linux = isLinux()
+  const root = singleChildDir(extractDir) ?? extractDir
+  const srcBin = path.join(root, linux ? 'binaries/linux-x86_64' : ENGINE_WIN64_DIR)
+  const engine = linux ? NFQWS2_BIN : WINWS2_EXE
+  if (!fs.existsSync(path.join(srcBin, engine))) throw new Error(`Engine binary ${engine} not found in ${cleanTag} release asset`)
+
+  // Wait until the download and validation succeed before stopping the service.
+  say('Stopping zapret service before engine update (if running)...')
+  if (linux) {
+    const { runPrivileged } = await import('./linux-privilege')
+    await runPrivileged('pkill', ['-x', NFQWS2_BIN], 10000).catch(() => undefined)
+  } else {
+    await runBestEffort('net.exe', ['stop', 'zapret'], 20000)
+    await runBestEffort('taskkill.exe', ['/IM', WINWS2_EXE, '/F'], 10000)
   }
 
-  const root = singleChildDir(extractDir) ?? extractDir
-  const srcWin = path.join(root, ...ENGINE_WIN64_DIR.split('/'))
-  if (!fs.existsSync(srcWin)) throw new Error(`Windows binaries not found in ${cleanTag} release asset`)
   const filesUpdated: string[] = []
   fs.mkdirSync(dataBin, { recursive: true })
-  for (const name of ENGINE_BIN_FILES) {
-    const src = path.join(srcWin, name)
+  for (const name of linux ? [NFQWS2_BIN] : ENGINE_BIN_FILES) {
+    const src = path.join(srcBin, name)
     if (!fs.existsSync(src)) continue
     const dest = path.join(dataBin, name)
     try {
@@ -1152,9 +1161,10 @@ export async function updateEngineToTag(
         fs.copyFileSync(src, dest)
         filesUpdated.push(`bin/${name}`)
       }
+      if (linux) fs.chmodSync(dest, 0o755)
     } catch (e) {
       const code = (e as NodeJS.ErrnoException)?.code
-      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES') {
+      if (code === 'EBUSY' || code === 'EPERM' || code === 'EACCES' || code === 'ETXTBSY') {
         throw new Error(
           `Cannot replace ${name}: file is locked. Stop the zapret service (Dashboard → Stop) and retry.`
         )
@@ -1194,136 +1204,6 @@ export async function updateEngineToTag(
   fs.rmSync(extractDir, { recursive: true, force: true })
   say(`Engine updated to ${cleanTag}: ${filesUpdated.length} files.`)
   return { tag: cleanTag, filesUpdated, backupDir }
-}
-
-/**
- * Linux engine install: locate the `nfqws` binary anywhere inside the
- * extracted release tree (layout differs between tags:
- * `binaries/linux-x86_64/`, `binaries/nfqws`, or top-level `nfqws`),
- * install it into `data/bin/` with +x, refresh overlapping fakes.
- */
-function installLinuxEngine(
-  extractDir: string,
-  dataBin: string,
-  backupDir: string,
-  cleanTag: string,
-  say: (t: string) => void,
-  onProgress?: ProgressCb
-): { tag: string; filesUpdated: string[]; backupDir: string } {
-  const root = singleChildDir(extractDir) ?? extractDir
-  const filesUpdated: string[] = []
-  // Candidate dirs first (fast path), then a bounded recursive search.
-  const candidates = [
-    path.join(root, 'binaries', 'linux-x86_64', 'nfqws'),
-    path.join(root, 'binaries', 'linux-x86-64', 'nfqws'),
-    path.join(root, 'binaries', 'nfqws'),
-    path.join(root, 'nfqws'),
-    path.join(root, 'bin', 'nfqws')
-  ]
-  let srcNfqws: string | null = null
-  for (const c of candidates) {
-    try {
-      if (fs.existsSync(c) && fs.statSync(c).isFile()) {
-        srcNfqws = c
-        break
-      }
-    } catch {
-      /* next */
-    }
-  }
-  if (!srcNfqws) {
-    srcNfqws = findFileRecursive(root, 'nfqws', 4)
-  }
-  if (!srcNfqws) throw new Error(`Linux nfqws binary not found in ${cleanTag} release asset`)
-  fs.mkdirSync(dataBin, { recursive: true })
-  const dest = path.join(dataBin, 'nfqws')
-  if (!fs.existsSync(dest) || !filesEqual(srcNfqws, dest)) {
-    fs.copyFileSync(srcNfqws, dest)
-    filesUpdated.push('bin/nfqws')
-  }
-  try {
-    fs.chmodSync(dest, 0o755)
-  } catch {
-    /* best-effort (FAT/odd perms) */
-  }
-  // Refresh overlapping fake payloads (`files/fake/`), same policy as Windows.
-  const fakeDirs = [path.join(root, 'files', 'fake'), path.join(root, 'files/fake')]
-  let srcFake: string | null = null
-  for (const d of fakeDirs) {
-    try {
-      if (fs.existsSync(d)) {
-        srcFake = d
-        break
-      }
-    } catch {
-      /* next */
-    }
-  }
-  if (!srcFake) srcFake = findDirRecursive(root, 'fake', 4)
-  if (srcFake && fs.existsSync(srcFake)) {
-    let destFiles: string[] = []
-    try {
-      destFiles = fs.readdirSync(dataBin).filter((f) => f.toLowerCase().endsWith('.bin'))
-    } catch {
-      destFiles = []
-    }
-    for (const f of destFiles) {
-      if (/^ACTIVE_/i.test(f)) continue
-      const src = path.join(srcFake, f)
-      if (!fs.existsSync(src)) continue
-      if (!filesEqual(src, dest)) {
-        try {
-          fs.copyFileSync(src, path.join(dataBin, f))
-          filesUpdated.push(`bin/${f}`)
-        } catch {
-          /* best-effort */
-        }
-      }
-    }
-  }
-  fs.writeFileSync(path.join(dataBin, ENGINE_VERSION_FILE), `${cleanTag}\n`, 'utf8')
-  onProgress?.({ percent: 100, transferred: 0, total: null })
-  say(`Engine updated to ${cleanTag}: ${filesUpdated.length} files.`)
-  return { tag: cleanTag, filesUpdated, backupDir }
-}
-
-function findFileRecursive(dir: string, name: string, maxDepth: number): string | null {
-  if (maxDepth < 0) return null
-  let entries: fs.Dirent[]
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return null
-  }
-  for (const e of entries) {
-    const p = path.join(dir, e.name)
-    if (e.isFile() && e.name === name) return p
-  }
-  for (const e of entries) {
-    if (!e.isDirectory() || e.name === '.git') continue
-    const hit = findFileRecursive(path.join(dir, e.name), name, maxDepth - 1)
-    if (hit) return hit
-  }
-  return null
-}
-
-function findDirRecursive(dir: string, name: string, maxDepth: number): string | null {
-  if (maxDepth < 0) return null
-  let entries: fs.Dirent[]
-  try {
-    entries = fs.readdirSync(dir, { withFileTypes: true })
-  } catch {
-    return null
-  }
-  for (const e of entries) {
-    if (e.isDirectory() && e.name === name) return path.join(dir, e.name)
-  }
-  for (const e of entries) {
-    if (!e.isDirectory() || e.name === '.git') continue
-    const hit = findDirRecursive(path.join(dir, e.name), name, maxDepth - 1)
-    if (hit) return hit
-  }
-  return null
 }
 
 /** Local .bin fake names available in bin/ (excluding ACTIVE_*). */

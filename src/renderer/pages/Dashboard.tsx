@@ -693,7 +693,7 @@ export default function Dashboard(): React.JSX.Element {
             {status.windivert === 'RUNNING' ? t('status.running') : t(`status.${stateKey(status.windivert)}`)}
           </Badge>
         </Row>
-        <Row label={platform === 'linux' ? 'nfqws' : t('dashboard.winws')}>
+        <Row label={platform === 'linux' ? 'nfqws2 / nfqws' : t('dashboard.winws')}>
           {platform === 'linux' && !status.isAdmin ? (
             // Unprivileged pgrep hits are unverifiable (stale/foreign daemons)
             // — never paint them green. Grant root to verify.

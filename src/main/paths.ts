@@ -9,8 +9,9 @@
 import { app } from 'electron'
 import path from 'node:path'
 import fs from 'node:fs'
-import { isLinux } from './platform'
-import { WINDOWS_ONLY_BIN_FILES, LINUX_ONLY_BIN_FILES } from '../shared/constants'
+import { engineBinaryName, isLinux } from './platform'
+import { ENGINE_VERSION_FILE, LINUX_ONLY_BIN_FILES, WINDOWS_ONLY_BIN_FILES } from '../shared/constants'
+import { usesZapret2 } from './strategy-parser'
 
 /** Read-only directory shipped inside the installer. */
 export function getBundledAssetsDir(): string {
@@ -54,21 +55,29 @@ export function getTgProxyLogPath(): string {
   return path.join(app.getPath('appData'), 'zapret-gui', 'tg-proxy.log')
 }
 
-function copyDirRecursive(src: string, dest: string, skip?: (name: string) => boolean): void {
+function copyDirRecursive(src: string, dest: string, shouldCopy: (dest: string) => boolean): void {
   fs.mkdirSync(dest, { recursive: true })
   for (const entry of fs.readdirSync(src, { withFileTypes: true })) {
-    if (skip?.(entry.name)) continue
     const s = path.join(src, entry.name)
     const d = path.join(dest, entry.name)
-    if (entry.isDirectory()) copyDirRecursive(s, d, skip)
-    else if (entry.isFile() && !fs.existsSync(d)) fs.copyFileSync(s, d)
+    if (entry.isDirectory()) copyDirRecursive(s, d, shouldCopy)
+    else if (entry.isFile() && shouldCopy(d)) fs.copyFileSync(s, d)
+  }
+}
+
+/** Replace seeded Zapret 1 strategies, preserving explicit imports and refreshed Zapret 2 strategies. */
+function isLegacyBundledStrategy(file: string): boolean {
+  try {
+    const strategy = JSON.parse(fs.readFileSync(file, 'utf8'))
+    return strategy.origin !== 'imported' && Array.isArray(strategy.args) && !usesZapret2(strategy.args)
+  } catch {
+    return false
   }
 }
 
 /**
- * First-run seeding: copy bundled `bin/`, `lists/`, `utils/`, `strategies/`
- * into the writable data dir (never overwrites user-modified files,
- * except that missing files are restored). Also creates `*-user.txt`
+ * Seed bundled assets, migrating the old bundled strategies to Zapret 2.
+ * Missing files are restored and imported strategies are preserved. Also creates `*-user.txt`
  * stubs exactly like `service.bat :load_user_lists`.
  *
  * Exception: `utils/check_updates.enabled` is user config behind the
@@ -84,27 +93,34 @@ export function ensureDataDirSeeded(): void {
   const keepFlagOff = fs.existsSync(data) && !fs.existsSync(flagPath)
   fs.mkdirSync(data, { recursive: true })
   if (fs.existsSync(bundled)) {
-    // Platform-specific engine binaries: Linux never gets winws.exe/WinDivert
-    // (~3.5 MB of dead weight), Windows never gets nfqws. Shared .bin fakes
-    // and lists seed on both.
     const linux = isLinux()
-    const skipBin = (name: string): boolean => {
-      const lower = name.toLowerCase()
-      if (linux) return (WINDOWS_ONLY_BIN_FILES as readonly string[]).some((n) => n.toLowerCase() === lower)
-      return (LINUX_ONLY_BIN_FILES as readonly string[]).some((n) => n.toLowerCase() === lower)
+    const foreignFiles = linux ? WINDOWS_ONLY_BIN_FILES : LINUX_ONLY_BIN_FILES
+    const engine = engineBinaryName()
+    const migratingEngine = fs.existsSync(path.join(bundled, 'bin', engine)) && !fs.existsSync(path.join(data, 'bin', engine))
+    // Write the version before copying the new executable so a failed seed can be retried.
+    const version = path.join(bundled, 'bin', ENGINE_VERSION_FILE)
+    if (migratingEngine && fs.existsSync(version)) {
+      fs.mkdirSync(path.join(data, 'bin'), { recursive: true })
+      fs.copyFileSync(version, path.join(data, 'bin', ENGINE_VERSION_FILE))
     }
-    for (const sub of ['bin', 'lists', 'utils', 'strategies']) {
+    for (const sub of ['bin', 'lists', 'utils', 'lua', 'strategies']) {
       const src = path.join(bundled, sub)
-      if (fs.existsSync(src)) copyDirRecursive(src, path.join(data, sub), sub === 'bin' ? skipBin : undefined)
+      if (!fs.existsSync(src)) continue
+      copyDirRecursive(src, path.join(data, sub), (to) => {
+        if (sub === 'bin' && foreignFiles.some((name) => name.toLowerCase() === path.basename(to).toLowerCase())) return false
+        return !fs.existsSync(to) || (sub === 'strategies' && isLegacyBundledStrategy(to))
+      })
     }
   }
-  // Seeded nfqws must stay executable (zip/tar transports and copyFileSync
-  // across filesystems can drop +x).
-  try {
-    const nfqws = path.join(data, 'bin', 'nfqws')
-    if (fs.existsSync(nfqws)) fs.chmodSync(nfqws, 0o755)
-  } catch {
-    /* best-effort */
+  if (isLinux()) {
+    for (const name of LINUX_ONLY_BIN_FILES) {
+      try {
+        const engine = path.join(data, 'bin', name)
+        if (fs.existsSync(engine)) fs.chmodSync(engine, 0o755)
+      } catch {
+        /* best-effort */
+      }
+    }
   }
   if (keepFlagOff) fs.rmSync(flagPath, { force: true })
   const lists = getListsDir()

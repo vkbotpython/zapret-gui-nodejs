@@ -7,9 +7,12 @@ export const APP_NAME = 'Zapret GUI'
 export const SERVICE_NAME = 'zapret'
 export const WINDIVERT_SERVICE = 'WinDivert'
 export const WINWS_EXE = 'winws.exe'
+export const WINWS2_EXE = 'winws2.exe'
+export const WINWS_IMAGES = [WINWS2_EXE, WINWS_EXE] as const
 
 /** Linux engine binary (bol-van/zapret NFQUEUE userspace daemon). */
 export const NFQWS_BIN = 'nfqws'
+export const NFQWS2_BIN = 'nfqws2'
 /** Linux nftables identity (mirrors zapret-discord-youtube-linux). */
 export const NFT_FAMILY = 'inet'
 export const NFT_TABLE = 'zapret'
@@ -25,15 +28,15 @@ export const UPSTREAM_OWNER = 'Flowseal'
 export const UPSTREAM_REPO = 'zapret-discord-youtube'
 export const UPSTREAM_BRANCH = 'main'
 
-/** Upstream DPI engine (winws.exe binaries): bol-van/zapret releases. */
+/** Upstream DPI engine: bol-van/zapret2 releases. */
 export const ENGINE_OWNER = 'bol-van'
-export const ENGINE_REPO = 'zapret'
-/** Windows x64 binaries inside a release asset (e.g. `zapret-v72.13.zip`). */
+export const ENGINE_REPO = 'zapret2'
+/** Windows x64 binaries inside a release asset. */
 export const ENGINE_WIN64_DIR = 'binaries/windows-x86_64'
 export const ENGINE_FAKES_DIR = 'files/fake'
 /** Engine binaries synced into `bin/` on update (allowlist — nothing else is touched). */
 export const ENGINE_BIN_FILES = [
-  'winws.exe',
+  WINWS2_EXE,
   'WinDivert.dll',
   'WinDivert64.sys',
   'cygwin1.dll',
@@ -41,31 +44,29 @@ export const ENGINE_BIN_FILES = [
   'ip2net.exe',
   'killall.exe'
 ] as const
-/** Linux engine binary shipped in `bundled-assets/bin/` (bol-van/zapret `linux-x86_64`). */
-export const ENGINE_LINUX_BIN_FILES = ['nfqws'] as const
 /** Windows-only files never seeded into the data dir on Linux (and vice versa). */
-export const WINDOWS_ONLY_BIN_FILES = [...ENGINE_BIN_FILES] as const
-export const LINUX_ONLY_BIN_FILES = [...ENGINE_LINUX_BIN_FILES] as const
+export const WINDOWS_ONLY_BIN_FILES = [...ENGINE_BIN_FILES, WINWS_EXE] as const
+export const LINUX_ONLY_BIN_FILES = [NFQWS2_BIN, NFQWS_BIN] as const
 export const ENGINE_VERSION_FILE = 'engine-version.txt'
 
 export const APP_OWNER = 'AvenCores'
 export const APP_REPO = 'zapret-gui-nodejs'
 
 export const URLS = {
-  versionTxt: `https://raw.githubusercontent.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/refs/heads/${UPSTREAM_BRANCH}/.service/version.txt`,
+  releasesApi: `https://api.github.com/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases?per_page=20`,
   ipsetTxt: `https://raw.githubusercontent.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/refs/heads/${UPSTREAM_BRANCH}/.service/ipset-service.txt`,
   hostsTxt: `https://raw.githubusercontent.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/refs/heads/${UPSTREAM_BRANCH}/.service/hosts`,
   // Source tree (not release artifacts): full branch snapshot with
   // strategies/*.bat, bin/, lists/ and utils/ at its root.
   repoArchive: (branch: string) => `https://codeload.github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/zip/refs/heads/${branch}`,
   branchHeadApi: `https://api.github.com/repos/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/commits/${UPSTREAM_BRANCH}`,
-  releasesPage: `https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases/latest`,
+  releasesPage: `https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases`,
   releaseTag: (tag: string) => `https://github.com/${UPSTREAM_OWNER}/${UPSTREAM_REPO}/releases/tag/${tag}`,
-  // DPI engine (bol-van/zapret): versioned release assets with Windows binaries.
+  // DPI engine (bol-van/zapret2): versioned release assets for both platforms.
   engineReleasesApi: `https://api.github.com/repos/${ENGINE_OWNER}/${ENGINE_REPO}/releases?per_page=20`,
   engineReleasesPage: `https://github.com/${ENGINE_OWNER}/${ENGINE_REPO}/releases`,
   engineReleaseTag: (tag: string) => `https://github.com/${ENGINE_OWNER}/${ENGINE_REPO}/releases/tag/${tag}`,
-  engineAsset: (tag: string) => `https://github.com/${ENGINE_OWNER}/${ENGINE_REPO}/releases/download/${tag}/zapret-${tag}.zip`,
+  engineAsset: (tag: string) => `https://github.com/${ENGINE_OWNER}/${ENGINE_REPO}/releases/download/${tag}/${ENGINE_REPO}-${tag}.zip`,
   // Project links + author socials (mirrors the badges at the top of README.md).
   appRepo: `https://github.com/${APP_OWNER}/${APP_REPO}`,
   appIssues: `https://github.com/${APP_OWNER}/${APP_REPO}/issues`,

@@ -1,5 +1,5 @@
 /**
- * Linux backend: `nfqws` + `nftables` (only).
+ * Linux backend: `nfqws2` (or `nfqws` for legacy strategies) + nftables.
  *
  * Port of the relevant parts of zapret-discord-youtube-linux
  * (`src/lib/common.sh` + `src/firewall-backends/00-nftables.sh`):
@@ -18,7 +18,8 @@ import { execFile } from 'node:child_process'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { materializeArgs } from './strategy-parser'
+import { materializeArgsForSpawn, usesZapret2 } from './strategy-parser'
+import { NFQWS2_BIN, NFQWS_BIN } from '../shared/constants'
 import { resolveGameFilterPorts, ensureListFilesExist } from './service-manager'
 import { runPrivileged, ensureRootPrivilege } from './linux-privilege'
 import type { ServiceOwnership, ServiceState, StatusSnapshot, Strategy } from '../shared/types'
@@ -31,7 +32,6 @@ export const NFT_CHAIN_PRE = 'pre'
 export const NFT_QUEUE_NUM = 220
 export const NFT_MARK = '0x40000000'
 export const NFT_RULE_COMMENT = 'Added by zapret-gui'
-export const NFQWS_BIN = 'nfqws'
 
 export const LINUX_ACTIVE_STRATEGY_FILE = 'linux-active-strategy.txt'
 export const LINUX_SERVICE_STATE_FILE = 'linux-service.json'
@@ -44,7 +44,7 @@ export const LINUX_INTERFACE_FILE = 'linux-interface.txt'
  * `man nfqws`, `grep nfqws` etc. — random user processes that must never
  * light up the dashboard or get killed.
  */
-export const NFQWS_MATCH_PATTERN = '(^|/)nfqws( |$)'
+export const NFQWS_MATCH_PATTERN = '(^|/)nfqws2?( |$)'
 
 export interface LinuxServiceState {
   strategyId: string
@@ -95,7 +95,8 @@ export function linuxDropUserArgs(overrideUsername?: string): string[] {
  * Pure except the username lookup — covered by unit tests.
  */
 export function buildLinuxTesterArgs(
-  rawArgs: string[]
+  rawArgs: string[],
+  zapret2 = usesZapret2(rawArgs)
 ):
   | { ok: true; tcp: string; udp: string; args: string[] }
   | { ok: false; error: string } {
@@ -108,12 +109,14 @@ export function buildLinuxTesterArgs(
     tcp,
     udp,
     args: [
-      `--dpi-desync-fwmark=${NFT_MARK}`,
-      `--qnum=${NFT_QUEUE_NUM}`,
-      ...linuxDropUserArgs(),
+      ...linuxEngineOptions(zapret2),
       ...stripWfArgs(rawArgs).map((a) => a.replace(/"/g, ''))
     ]
   }
+}
+
+function linuxEngineOptions(zapret2: boolean): string[] {
+  return [`--${zapret2 ? 'fwmark' : 'dpi-desync-fwmark'}=${NFT_MARK}`, `--qnum=${NFT_QUEUE_NUM}`, ...linuxDropUserArgs()]
 }
 
 /** Sanitize an interface name for use in nft/pkill argv. */
@@ -133,9 +136,9 @@ export function parseWfPorts(args: string[]): { tcp: string; udp: string } {
   let udp = ''
   for (const raw of args) {
     const a = String(raw).trim().replace(/^"|"$/g, '')
-    const mTcp = a.match(/^--wf-tcp=(.*)$/i)
+    const mTcp = a.match(/^--wf-tcp(?:-out)?=(.*)$/i)
     if (mTcp) tcp = (mTcp[1] ?? '').replace(/^"|"$/g, '').trim()
-    const mUdp = a.match(/^--wf-udp=(.*)$/i)
+    const mUdp = a.match(/^--wf-udp(?:-out)?=(.*)$/i)
     if (mUdp) udp = (mUdp[1] ?? '').replace(/^"|"$/g, '').trim()
   }
   return { tcp, udp }
@@ -149,7 +152,7 @@ export function parseWfPorts(args: string[]): { tcp: string; udp: string } {
 export function stripWfArgs(args: string[]): string[] {
   return args.filter((a) => {
     const t = String(a).trim().replace(/^"|"$/g, '')
-    return !/^--wf-(tcp|udp)=/i.test(t)
+    return !/^--wf-/i.test(t)
   })
 }
 
@@ -242,15 +245,16 @@ function runRawCapture(file: string, args: string[], timeoutMs = 10000): Promise
 }
 
 /** Resolve the nfqws binary: data/bin first, then system PATH. */
-export function resolveNfqwsPath(dataDir: string): string {
-  const local = path.join(dataDir, 'bin', NFQWS_BIN)
+export function resolveNfqwsPath(dataDir: string, zapret2 = true): string {
+  const name = zapret2 ? NFQWS2_BIN : NFQWS_BIN
+  const local = path.join(dataDir, 'bin', name)
   try {
     fs.accessSync(local, fs.constants.X_OK)
     return local
   } catch {
     /* not yet downloaded — try PATH */
   }
-  return NFQWS_BIN
+  return name
 }
 
 export function getLinuxInterface(dataDir: string): string {
@@ -486,13 +490,14 @@ export async function installLinuxStrategy(
   await ensureRootPrivilege()
   const iface = sanitizeInterface(opts.interface ?? getLinuxInterface(opts.dataDir))
   const { tcp: gameTcp, udp: gameUdp } = resolveGameFilterPorts(opts.dataDir)
-  const materialized = materializeArgs(strategy.args, { binDir: opts.binDir, listsDir: opts.listsDir, gameTcp, gameUdp })
+  const materialized = materializeArgsForSpawn(strategy.args, {
+    binDir: opts.binDir, listsDir: opts.listsDir, luaDir: path.join(opts.dataDir, 'lua'), gameTcp, gameUdp
+  })
+  const zapret2 = usesZapret2(strategy.args)
   const { tcp, udp } = parseWfPorts(materialized)
-  if (!tcp && !udp) {
-    throw new Error(`Strategy "${strategy.name}" has no --wf-tcp/--wf-udp ports — cannot build nftables rules`)
-  }
-  const filterArgs = stripWfArgs(materialized).map((a) => a.replace(/"/g, ''))
-  const nfqwsPath = resolveNfqwsPath(opts.dataDir)
+  if (!tcp && !udp) throw new Error(`Strategy "${strategy.name}" has no outbound --wf-* ports — cannot build nftables rules`)
+  const filterArgs = stripWfArgs(materialized)
+  const nfqwsPath = resolveNfqwsPath(opts.dataDir, zapret2)
   try {
     if (path.isAbsolute(nfqwsPath)) fs.accessSync(nfqwsPath, fs.constants.X_OK)
   } catch {
@@ -507,12 +512,11 @@ export async function installLinuxStrategy(
 
   say(`Stopping previous nfqws (if any)...`)
   await stopNfqwsProcesses(say)
-  await clearNftables(true)
 
   say(`Setting up nftables (tcp: ${tcp || '—'}, udp: ${udp || '—'}, iface: ${iface})...`)
   await setupNftables(tcp, udp, iface, say)
 
-  const daemonArgs = ['--daemon', `--dpi-desync-fwmark=${NFT_MARK}`, `--qnum=${NFT_QUEUE_NUM}`, ...linuxDropUserArgs(), ...filterArgs]
+  const daemonArgs = ['--daemon', ...linuxEngineOptions(zapret2), ...filterArgs]
   say(`Starting nfqws --daemon (${filterArgs.length} args)...`)
   const started = await runPrivileged(nfqwsPath, daemonArgs, 20000)
   if (started.code !== 0) {
@@ -551,10 +555,12 @@ export async function startLinuxService(dataDir: string, onLog?: (text: string) 
   const state = readLinuxServiceState(dataDir)
   if (!state) throw new Error('No Linux strategy installed — apply a strategy on the Strategies tab first')
   ensureListFilesExist(path.join(dataDir, 'lists'), state.nfqwsArgs, say)
-  const nfqwsPath = resolveNfqwsPath(dataDir)
+  const zapret2 = usesZapret2(state.nfqwsArgs)
+  const nfqwsPath = resolveNfqwsPath(dataDir, zapret2)
   await setupNftables(state.tcpPorts, state.udpPorts, state.interface, say)
-  const started = await runPrivileged(nfqwsPath, ['--daemon', `--dpi-desync-fwmark=${NFT_MARK}`, `--qnum=${NFT_QUEUE_NUM}`, ...linuxDropUserArgs(), ...state.nfqwsArgs], 20000)
+  const started = await runPrivileged(nfqwsPath, ['--daemon', ...linuxEngineOptions(zapret2), ...state.nfqwsArgs], 20000)
   if (started.code !== 0) {
+    await clearNftables(true).catch(() => undefined)
     throw new Error(`nfqws failed to start: ${trimEngineOutput(`${started.stdout}\n${started.stderr}`) || `exit ${started.code}`}`)
   }
   writeLinuxActiveStrategy(dataDir, state.strategyName)

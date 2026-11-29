@@ -131,14 +131,11 @@ jobs:
 
       - name: Verify bundled assets
         run: |
-          if [ ! -f 'bundled-assets/bin/nfqws' ]; then
-            echo 'bundled-assets/bin/nfqws missing. Commit bundled-assets/ or add a step that downloads the upstream release ZIP.' >&2
+          if [ ! -f 'bundled-assets/bin/nfqws2' ]; then
+            echo 'bundled-assets/bin/nfqws2 missing.' >&2
             exit 1
           fi
-          if [ ! -x 'bundled-assets/bin/nfqws' ]; then
-            echo 'bundled-assets/bin/nfqws lost its +x bit — fixing for this build (check .gitattributes / fileMode).' >&2
-            chmod +x bundled-assets/bin/nfqws
-          fi
+          chmod +x bundled-assets/bin/nfqws bundled-assets/bin/nfqws2
           if [ ! -f 'build/app-icon.png' ]; then
             echo 'build/app-icon.png missing (referenced by electron-builder.yml linux.icon).' >&2
             exit 1

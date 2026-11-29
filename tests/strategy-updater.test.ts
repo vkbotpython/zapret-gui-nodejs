@@ -47,7 +47,7 @@ describe('getSystemHostsPath', () => {
   })
 })
 
-describe('engine tags (bol-van/zapret releases)', () => {
+describe('engine tags (bol-van/zapret2 releases)', () => {
   it('validates tags', () => {
     expect(isValidEngineTag('v72.13')).toBe(true)
     expect(isValidEngineTag('v72.9')).toBe(true)
@@ -58,7 +58,7 @@ describe('engine tags (bol-van/zapret releases)', () => {
   })
 
   it('builds the release asset URL, never a raw/path-traversal URL', () => {
-    expect(engineAssetUrl('v72.13')).toBe('https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip')
+    expect(engineAssetUrl('v1.0.7')).toBe('https://github.com/bol-van/zapret2/releases/download/v1.0.7/zapret2-v1.0.7.zip')
     expect(() => engineAssetUrl('../evil')).toThrow('Invalid engine tag')
   })
 
@@ -72,21 +72,21 @@ describe('engine tags (bol-van/zapret releases)', () => {
   it('parses the GitHub releases API payload, skipping invalid entries', () => {
     const payload = [
       {
-        tag_name: 'v72.13',
-        name: 'v72.13',
+        tag_name: 'v1.0.8',
+        name: 'v1.0.8',
         published_at: '2026-07-21T06:25:03Z',
-        html_url: 'https://github.com/bol-van/zapret/releases/tag/v72.13',
-        assets: [{ name: 'zapret-v72.13.zip', browser_download_url: 'https://github.com/bol-van/zapret/releases/download/v72.13/zapret-v72.13.zip' }]
+        html_url: 'https://github.com/bol-van/zapret2/releases/tag/v1.0.8',
+        assets: [{ name: 'zapret2-v1.0.8.zip', browser_download_url: 'https://github.com/bol-van/zapret2/releases/download/v1.0.8/zapret2-v1.0.8.zip' }]
       },
       { tag_name: 'not-a-version', name: 'x' },
       'garbage',
-      { tag_name: 'v72.12', published_at: '2026-03-12T11:43:00Z', assets: [] }
+      { tag_name: 'v1.0.7', published_at: '2026-03-12T11:43:00Z', assets: [] }
     ]
     const list = parseEngineReleases(payload)
-    expect(list.map((r) => r.tag)).toEqual(['v72.13', 'v72.12'])
-    expect(list[0].zipUrl).toContain('zapret-v72.13.zip')
+    expect(list.map((r) => r.tag)).toEqual(['v1.0.8', 'v1.0.7'])
+    expect(list[0].zipUrl).toContain('zapret2-v1.0.8.zip')
     // Missing asset entry falls back to the conventional URL.
-    expect(list[1].zipUrl).toBe('https://github.com/bol-van/zapret/releases/download/v72.12/zapret-v72.12.zip')
+    expect(list[1].zipUrl).toBe('https://github.com/bol-van/zapret2/releases/download/v1.0.7/zapret2-v1.0.7.zip')
     expect(parseEngineReleases({})).toEqual([])
   })
 

@@ -9,9 +9,9 @@ import path from 'node:path'
 import { execFile } from 'node:child_process'
 import { runCmd, runPowershell, runSh } from './exec'
 import { getBinDir } from './paths'
-import { SERVICE_NAME } from '../shared/constants'
+import { NFQWS2_BIN, SERVICE_NAME } from '../shared/constants'
 import { CONFLICTING_SERVICES } from '../shared/constants'
-import { detectServiceOwnership, getWinwsProcessPath } from './service-manager'
+import { detectServiceOwnership, getWinwsProcessPath, isWinwsRunning } from './service-manager'
 import type { DiagnosticCheck } from '../shared/types'
 import type { I18nKey } from '../shared/i18n'
 import { queryServiceState as scQueryState } from './service-manager'
@@ -189,8 +189,7 @@ async function checkHostsYoutube(): Promise<DiagnosticCheck> {
 
 async function checkWinDivertStuck(): Promise<DiagnosticCheck> {
   const wd = await scQueryState('WinDivert')
-  const r = await runCmd('tasklist /FI "IMAGENAME eq winws.exe" /FO CSV /NH')
-  const winws = r.stdout.toLowerCase().includes('winws.exe')
+  const winws = await isWinwsRunning()
   if (!winws && (wd === 'RUNNING' || wd === 'STOP_PENDING')) {
     // Read-only: diagnostics must never mutate the system. Removal is
     // offered explicitly via Tools ("Remove conflicting services").
@@ -224,8 +223,7 @@ async function checkForeign(): Promise<DiagnosticCheck> {
     const state = await scQueryState(SERVICE_NAME)
     if (state === 'NOT_INSTALLED') {
       // No service — but a stray winws.exe means a portable foreign bundle.
-      const r = await runCmd('tasklist /FI "IMAGENAME eq winws.exe" /FO CSV /NH')
-      const running = r.stdout.toLowerCase().includes('winws.exe')
+      const running = await isWinwsRunning()
       if (!running) {
         return { ...base, level: 'ok', detail: 'no foreign installs', detailKey: 'diag.detail.noForeign' }
       }
@@ -238,7 +236,7 @@ async function checkForeign(): Promise<DiagnosticCheck> {
       return {
         ...base,
         level: 'warn',
-        detail: `winws.exe running without a service (${p ?? 'unknown path'}) — likely a foreign portable bundle`,
+        detail: `Zapret engine running without a service (${p ?? 'unknown path'}) — likely a foreign portable bundle`,
         detailKey: 'diag.detail.foreignPortable',
         detailParams: { path: p ?? 'unknown' }
       }
@@ -411,17 +409,17 @@ function checkLinuxNfqws(): DiagnosticCheck {
   try {
     const bin = getBinDir()
     present =
-      fs.existsSync(path.join(bin, 'nfqws')) ||
-      fs.existsSync('/usr/bin/nfqws') ||
-      fs.existsSync('/usr/local/bin/nfqws') ||
-      fs.existsSync('/opt/zapret/nfqws')
+      fs.existsSync(path.join(bin, NFQWS2_BIN)) ||
+      fs.existsSync(`/usr/bin/${NFQWS2_BIN}`) ||
+      fs.existsSync(`/usr/local/bin/${NFQWS2_BIN}`) ||
+      fs.existsSync(`/opt/zapret2/${NFQWS2_BIN}`)
   } catch {
     present = false
   }
   return {
     ...base,
     level: present ? 'ok' : 'fail',
-    detail: present ? 'nfqws present' : 'nfqws NOT found — update the DPI engine (Updates tab)',
+    detail: present ? 'nfqws2 present' : 'nfqws2 not found — update the DPI engine (Updates tab)',
     detailKey: present ? 'diag.detail.sysOk' : 'diag.detail.sysFail'
   }
 }

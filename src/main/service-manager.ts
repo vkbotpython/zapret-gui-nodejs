@@ -10,8 +10,9 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { runCmd, runPowershell } from './exec'
 import { getBinDir, getBundledAssetsDir, getListsDir } from './paths'
-import { materializeArgs, quoteArg, extractListFileRefs, stubContentForListFile } from './strategy-parser'
-import { SERVICE_NAME, WINDIVERT_SERVICE, WINWS_EXE, CONFLICTING_SERVICES } from '../shared/constants'
+import { materializeArgs, quoteArg, extractListFileRefs, stubContentForListFile, usesZapret2 } from './strategy-parser'
+import { SERVICE_NAME, WINDIVERT_SERVICE, WINWS_IMAGES, CONFLICTING_SERVICES } from '../shared/constants'
+import { engineBinaryName } from './platform'
 import type { GameFilterMode, IPSetMode, ServiceOwnership, ServiceState, StatusSnapshot, Strategy } from '../shared/types'
 import { translate, type Locale } from '../shared/i18n'
 
@@ -82,6 +83,10 @@ export async function isProcessRunning(image: string): Promise<boolean> {
   const safe = String(image).replace(/[^A-Za-z0-9_. -]/g, '').slice(0, 64) || 'winws.exe'
   const r = await runCmd(`tasklist /FI "IMAGENAME eq ${safe}" /FO CSV /NH`)
   return r.stdout.toLowerCase().includes(safe.toLowerCase())
+}
+
+export async function isWinwsRunning(): Promise<boolean> {
+  return (await Promise.all(WINWS_IMAGES.map(isProcessRunning))).some(Boolean)
 }
 
 async function killProcess(image: string): Promise<void> {
@@ -170,7 +175,7 @@ export function detectServiceOwnership(
 /** Full path of a running `winws.exe` (null when not running / unknown). */
 export async function getWinwsProcessPath(): Promise<string | null> {
   const r = await runPowershell(
-    `(Get-Process -Name 'winws' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path -ErrorAction SilentlyContinue)`
+    `(Get-Process -Name 'winws2','winws' -ErrorAction SilentlyContinue | Select-Object -First 1 -ExpandProperty Path -ErrorAction SilentlyContinue)`
   )
   const p = (r.stdout ?? '').trim()
   return p === '' ? null : p
@@ -197,7 +202,7 @@ export async function getStatus(isAdmin: boolean): Promise<StatusSnapshot> {
     const [zapret, windivert, winwsRunning, reg, winwsPath] = await Promise.all([
       scQuery(SERVICE_NAME),
       scQuery(WINDIVERT_SERVICE),
-      isProcessRunning(WINWS_EXE),
+      isWinwsRunning(),
       readStrategyRegistry(),
       getWinwsProcessPath()
     ])
@@ -511,7 +516,10 @@ export async function installStrategy(
   const binDir = getBinDir()
   const listsDir = getListsDir()
   const { tcp, udp } = resolveGameFilterPorts(dataDir)
-  const args = materializeArgs(strategy.args, { binDir, listsDir, gameTcp: tcp, gameUdp: udp }).map(quoteArg)
+  const args = materializeArgs(strategy.args, { binDir, listsDir, luaDir: path.join(dataDir, 'lua'), gameTcp: tcp, gameUdp: udp }).map(quoteArg)
+  const exe = path.join(binDir, engineBinaryName(usesZapret2(strategy.args)))
+  if (!fs.existsSync(exe)) throw new Error(`Engine binary not found: ${exe}`)
+  ensureListFilesExist(listsDir, args, onLog)
 
   const say = (t: string): void => {
     onLog?.(t)
@@ -525,7 +533,7 @@ export async function installStrategy(
   say(`Creating service: sc create ${SERVICE_NAME} ...`)
   // See quoteImagePathForSc: the value must reach sc.exe as a single argv
   // element with the exe quoted on its own (`"exe" args`).
-  const imagePath = buildServiceImagePath(path.join(binDir, WINWS_EXE), args)
+  const imagePath = buildServiceImagePath(exe, args)
   const created = await runCmd(`sc create ${SERVICE_NAME} binPath= ${quoteImagePathForSc(imagePath)} DisplayName= "zapret" start= auto`)
   if (created.code !== 0 && !/FAILED 1072|already exists|marked for deletion/i.test(created.stdout + created.stderr)) {
     throw new Error(`sc create failed: ${(created.stdout + created.stderr).trim().slice(0, 500)}`)
@@ -555,9 +563,10 @@ export async function removeServices(onLog?: (text: string) => void): Promise<vo
   } else {
     say('Service "zapret" is not installed.')
   }
-  if (await isProcessRunning(WINWS_EXE)) {
-    say('Killing stray winws.exe...')
-    await killProcess(WINWS_EXE)
+  for (const image of WINWS_IMAGES) {
+    if (!(await isProcessRunning(image))) continue
+    say(`Killing stray ${image}...`)
+    await killProcess(image)
   }
   for (const svc of [WINDIVERT_SERVICE, 'WinDivert14']) {
     if ((await scQuery(svc)) !== 'NOT_INSTALLED') {

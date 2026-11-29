@@ -42,10 +42,10 @@ nsis:
 linux:
   icon: build/app-icon.png
   category: Network
-  description: Desktop GUI for zapret DPI bypass (nfqws + nftables) — Discord / YouTube / Telegram
+  description: Desktop GUI for zapret DPI bypass (nfqws2 + nftables) — Discord / YouTube / Telegram
   maintainer: avencores
   vendor: avencores
-  synopsis: Zapret DPI bypass manager (nfqws + nftables)
+  synopsis: Zapret DPI bypass manager (nfqws2 + nftables)
   syncDesktopName: true
   # Only native distro packages: .deb for apt-based distros, .rpm for dnf-based.
   # No AppImage / snap / flatpak targets.

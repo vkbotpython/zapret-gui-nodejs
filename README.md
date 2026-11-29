@@ -26,8 +26,10 @@
 </p>
 
 Десктопный GUI для [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube)
-— обход DPI-блокировок Discord / YouTube / Telegram через `winws.exe` + WinDivert,
+— обход DPI-блокировок Discord / YouTube / Telegram через Zapret 2,
 плюс встроенный MTProto-прокси для Telegram Desktop (мост MTProto → WebSocket, порт `127.0.0.1:1443`).
+
+В комплекте [Flowseal 2.0.0-rc2](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.0-rc2): `winws2.exe` + WinDivert на Windows, `nfqws2` на Linux и 26 общих стратегий с Lua. После обновления заново примените выбранную встроенную стратегию, чтобы перевести уже установленную службу на Zapret 2. Импортированные стратегии Zapret 1 продолжают работать со старым движком.
 
 Стек: **Electron + React + TypeScript + TailwindCSS + zustand**,
 установщик через **electron-builder (NSIS / deb / rpm)**, автообновление приложения через **electron-updater**.
@@ -35,7 +37,7 @@
 > Windows 10/11 x64: требуются права администратора
 > (драйвер WinDivert + служба `zapret` + файл hosts).
 >
-> Linux x64: поддерживается бэкенд **только nftables** (`nfqws` + таблица `inet zapret`,
+> Linux x64: поддерживается бэкенд **только nftables** (`nfqws2` + таблица `inet zapret`,
 > по мотивам [zapret-discord-youtube-linux](https://github.com/Sergeydigl3/zapret-discord-youtube-linux)).
 > Нативные пакеты: **.deb** (apt) и **.rpm** (dnf), зависимости: `nftables`, `iproute2`/`iproute`,
 > `procps`/`procps-ng`, `polkit` (для системного запроса пароля).
@@ -48,7 +50,7 @@
 > `pkexec --disable-internal-agent`) — диалоги появляются только по явному клику
 > (кнопка/трей/старт/стоп), а не каждые 15 секунд. Не запускайте приложение через
 > `sudo` — оно откажется стартовать.
-> Движок `nfqws` (bol-van/zapret `linux-x86_64`, сейчас v72.13) уже встроен
+> Движок `nfqws2` (bol-van/zapret2 `linux-x86_64`, v1.0.7) уже встроен
 > в `bundled-assets/bin/` — скачивание через «Обновления» нужно только для
 > перехода на другую версию. Демон запускается с `--user=<твой логин>` (сброс
 > root на desktop-пользователя вместо `nobody`), поэтому списки в `~/.config`
@@ -80,7 +82,7 @@
 | Дашборд | Статус `zapret` / WinDivert / `winws.exe`, активная стратегия, путь сервиса, кнопки Старт / Стоп / Рестарт / Удалить, детект чужого сервиса + takeover, блок Hosts (проверка/применение/контроль), блок Telegram-прокси (статус, Старт / Стоп / Рестарт, соединения, трафик, `tg://proxy`-ссылка + копирование / открытие в Telegram), bypass-проверки Discord/YouTube/Cloudflare |
 | Стратегии | Все 22 стратегии из upstream, установка службой Windows, тестовый запуск в foreground-режиме с живым выводом, поиск, бейджи desync-методов, импорт своих `.bat`, удаление импортированных + тюнинг поверх стратегии: Game Filter, режим IPSet, активные `.bin`-фейки Discord/Game |
 | Списки | Редактор пользовательских `*-user.txt` (`list-general-user.txt`, `list-exclude-user.txt`, `ipset-exclude-user.txt` + любые новые `*-user.txt`): счётчик записей, добавление, дедупликация, сортировка, лимит 2 МБ |
-| Обновления | Версия zapret-данных, IPSet, стратегии (снапшот ветки), движок `bol-van/zapret` (выбор тега, allowlist бинарей в `bin/`), автообновление приложения (`electron-updater`) |
+| Обновления | Версия zapret-данных, IPSet, стратегии (снапшот ветки), движок `bol-van/zapret2` (выбор тега, allowlist бинарей в `bin/`), автообновление приложения (`electron-updater`) |
 | Настройки | Автозапуск с Windows + рядом опция «Запускаться свёрнутым в трей», поведение трея: иконка в трее, сворачивание при закрытии, пункты меню стратегий/тюнинга/быстрых настроек; секция Telegram-прокси (автозапуск прокси, CF-fallback, порт, адрес, IP дата-центров, пул, буфер, CF/Worker-домены, FakeTLS, тестовые DC, PROXY-протокол); флаг автопроверки обновлений — на странице Обновлений |
 | Диагностика | 17 проверок + инструменты: очистка кэша Discord, удаление конфликтующих сервисов, встроенные тесты стратегий (standard/dpi) + встроенная секция Логи (живой поток, фильтр, экспорт; отдельная страница `logs` оставлена как legacy-алиас на диагностику) |
 | Прочее | 28 языков с автоопределением языка ОС и fallback на английский, тёмная/светлая/авто тема, иконка трея с цветом статуса, мастер первого запуска, флаги языков в сайдбаре, выбор языка и темы на странице установщика |
@@ -175,20 +177,18 @@ TypeScript-порт оригинала,
 
 ## 🔄 Обновления
 
-* `checkZapretUpdates()` — сравнивает локальный `bundled-assets/service/version.txt` (сейчас `1.10.2`, это версия **zapret-данных**, не приложения!) с upstream `.service/version.txt` через `compareVersions()`
+* `checkZapretUpdates()` — сравнивает `bundled-assets/service/version.txt` (версию комплекта стратегий) с опубликованными тегами Flowseal, включая релиз-кандидаты.
 * `updateIPSetList()` — качает `.service/ipset-service.txt` → `lists/ipset-all.txt`, удаляет stale `.backup`, возвращает `{ lines, bytes }`
 * `checkHosts()` / `applyHosts()` — качает `.service/hosts`, сравнивает первую/последнюю строки с системным `hosts`, при применении заменяет zapret-блок или дописывает + бэкап `hosts.zapret-gui.bak`
-* `updateStrategiesFromGithub()` — только настройки обхода, без исполняемых файлов:
+* `updateStrategiesFromGithub()` — обновляет стратегии, Lua, списки и пейлоады:
   1. Снапшот исходников ветки `UPSTREAM_BRANCH` через `codeload.github.com/.../zip/refs/heads/<branch>` (не release-ассеты) + `branchHeadApi` для SHA
   2. Скачивание с прогрессом `zapret:on-download-progress` (0–80%)
-  3. Бэкап `lists/utils/strategies` (+ только `bin/*.bin`-фейки) → `data/_backup/<timestamp>` (хранятся последние 5)
+  3. Бэкап `lists/utils/lua/strategies` (+ только `bin/*.bin`-фейки) → `data/_backup/<timestamp>` (хранятся последние 5)
   4. `Expand-Archive` через PowerShell, обход одного top-level каталога
   5. Копирование только изменённых файлов (сравнение по размеру + хешу), `lists/*-user.txt` никогда не затираются; из `bin/` синкаются только фейк-пейлоады `*.bin` (кроме `ACTIVE_*`), `.exe`/`.dll`/`.sys`/`nfqws` никогда не трогаются (движок обновляется только через `updateEngineToTag`)
   6. Регенерация `strategies/*.json` из `*.bat` корня архива (`origin: 'bundled'`, `service.bat` исключён, импортированные стратегии с тем же id не затираются)
-* Движок `bol-van/zapret` (`listEngineReleases/checkEngineUpdates/updateEngineToTag`):
-  выбор тега `/^v\d[\w.\-]{0,31}$/` → `zapret-<tag>.zip` → синхронизация только allowlist `ENGINE_BIN_FILES`
-  (`winws.exe`, `WinDivert.dll`, `WinDivert64.sys`, `cygwin1.dll`, `mdig.exe`, `ip2net.exe`, `killall.exe`)
-  + `files/fake/*.bin` (кроме `ACTIVE_*`) в `bin/`, версия в `bin/engine-version.txt`, перед копией `net stop zapret` + `taskkill winws.exe`
+* Движок `bol-van/zapret2` (`listEngineReleases/checkEngineUpdates/updateEngineToTag`):
+  `zapret2-<tag>.zip` → `winws2.exe` и сопутствующие библиотеки на Windows или `nfqws2` на Linux x64. Версия хранится в `bin/engine-version.txt`.
 * Автообновление приложения: `electron-updater` (`autoDownload: false`, проверка при старте + каждые 6ч, события `zapret:app-update-available` / `zapret:app-update-downloaded`, нативный диалог «Скачать / Позже» + баннер в UI, установка через `quitAndInstall`)
 
 ## 🩺 Диагностика (17 проверок)
@@ -313,7 +313,7 @@ src/
   shared/       types.ts (ServiceState, Strategy, StatusSnapshot, DiagnosticCheck, UpdateInfo, EngineVersionInfo, AppSettings, TgProxySettings/TgProxyStats, IPC ~65 каналов)
                 constants.ts (SERVICE_NAME=zapret, UPSTREAM_OWNER=Flowseal, ENGINE_OWNER=bol-van, URLS, CONFLICTING_SERVICES, FAKE_*.bin, TG_PROXY_DEFAULT_PORT/DC_IPS/WS_PATH)
                 i18n.ts + locales/ (28 словарей)
-bundled-assets/ bin/ (engine-version.txt) lists/ utils/ strategies/ (22 JSON) bat/ (22 general*.bat + service.bat) service/ (version.txt + engine-version.txt + hosts) tray/ (4 PNG) icon.ico
+bundled-assets/ bin/ (engine-version.txt) lists/ lua/ utils/ strategies/ (26 JSON) bat/ (26 general*.bat + service.bat) service/ (version.txt + engine-version.txt + hosts) tray/ (4 PNG) icon.ico
 scripts/        generate-strategies.mjs + clean.mjs + make-icon.mjs
 tests/          17 x *.test.ts + setup.ts
 .github/workflows/ build.yml release.yml

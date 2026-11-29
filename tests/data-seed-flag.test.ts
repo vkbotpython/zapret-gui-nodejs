@@ -59,4 +59,24 @@ describe('ensureDataDirSeeded check_updates.enabled', () => {
 
     expect(fs.readFileSync(path.join(dataUtils, flagName), 'utf8')).toBe('ENABLED\n')
   })
+
+  it('replaces legacy bundled strategies and keeps imports and user lists on upgrade', () => {
+    const data = path.dirname(dataUtils)
+    const legacy = JSON.stringify({ args: ['--dpi-desync=multisplit'] })
+    const imported = JSON.stringify({ origin: 'imported', args: ['--dpi-desync=fake'] })
+    const modern = JSON.stringify({ origin: 'bundled', args: ['--lua-init=@<LUA>/blobs.lua'] })
+    const userList = path.join(data, 'lists', 'list-general-user.txt')
+    fs.writeFileSync(userList, 'custom.example\n')
+
+    for (const [name, existing] of [['general.json', legacy], ['general (ALT).json', imported]]) {
+      fs.writeFileSync(path.join(data, 'strategies', name), existing)
+      fs.writeFileSync(path.join(tmp, 'bundled-assets', 'strategies', name), modern)
+    }
+
+    ensureDataDirSeeded()
+
+    expect(fs.readFileSync(path.join(data, 'strategies', 'general.json'), 'utf8')).toBe(modern)
+    expect(fs.readFileSync(path.join(data, 'strategies', 'general (ALT).json'), 'utf8')).toBe(imported)
+    expect(fs.readFileSync(userList, 'utf8')).toBe('custom.example\n')
+  })
 })

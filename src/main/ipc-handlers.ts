@@ -27,7 +27,7 @@ import {
   deleteImportedStrategy,
   ensureListFilesExist
 } from './service-manager'
-import { parseBatContent, materializeArgsForSpawn, quoteArg } from './strategy-parser'
+import { parseBatContent, materializeArgsForSpawn, quoteArg, usesZapret2 } from './strategy-parser'
 import { resolveGameFilterPorts } from './service-manager'
 import { runDiagnostics } from './diagnostics'
 import {
@@ -54,8 +54,7 @@ import { translate } from '../shared/i18n'
 import { clearBufferedLogs, getBufferedLogs, info, warn, err } from './logger'
 import { isAdmin, relaunchAppAsAdmin, spawnLong, killPidTree } from './exec'
 import { isAllowedTgProxyLink } from './shell-security'
-import { WINWS_EXE } from '../shared/constants'
-import { isLinux } from './platform'
+import { engineBinaryName, isLinux } from './platform'
 import { hasRootPrivilege, ensureRootPrivilege, runPrivileged, spawnPrivileged } from './linux-privilege'
 import {
   getLinuxStatus,
@@ -66,10 +65,12 @@ import {
   listNetworkInterfaces,
   getLinuxInterface,
   setLinuxInterface,
-  stripWfArgs,
-  linuxDropUserArgs,
+  buildLinuxTesterArgs,
+  clearNftables,
+  isNfqwsRunning,
   NFQWS_MATCH_PATTERN,
-  resolveNfqwsPath
+  resolveNfqwsPath,
+  setupNftables
 } from './linux-service'
 import { abortActiveChild, runConfigTests } from './config-tester'
 import { win, safeSend } from './window'
@@ -96,6 +97,8 @@ import { TG_PROXY_DEFAULT_HOST, TG_PROXY_RESTART_ARG, ADMIN_RELAUNCH_ARG } from 
 
 let testProc: ChildProcess | null = null
 let configTesterAbort: AbortController | null = null
+let foregroundTestStarting = false
+let linuxTestCleanup: (() => Promise<void>) | null = null
 
 function sendLog(source: 'app' | 'winws' | 'updater' | 'diag' | 'tg-proxy', level: 'info' | 'warn' | 'error', text: string): void {
   // log() already forwards to the renderer via the global onLog subscription
@@ -308,7 +311,7 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle(IPC.deleteStrategy, async (_e, strategyId: string) => {
-    stopTestInternal()
+    await stopTestInternal()
     const name = deleteImportedStrategy(getStrategiesDir(), strategyId)
     if (loadSettings().activeStrategyId === strategyId) {
       saveSettings({ activeStrategyId: null })
@@ -319,72 +322,83 @@ export function registerIpcHandlers(): void {
 
   ipcMain.handle(IPC.testStrategy, async (_e, strategyId: string) => {
     // Foreground test and config-tester share the packet path — never run both.
-    if (configTesterAbort) throw new Error('Config tests are running — stop them first')
-    stopTestInternal()
+    if (configTesterAbort || foregroundTestStarting) throw new Error('Another test is starting or running')
+    foregroundTestStarting = true
+    try {
+      await stopTestInternal()
+      return await startForegroundTest(strategyId)
+    } finally {
+      foregroundTestStarting = false
+    }
+  })
+
+  async function startForegroundTest(strategyId: string): Promise<boolean> {
     const s = findStrategy(strategyId)
     if (!s) throw new Error(`Strategy not found: ${strategyId}`)
-    const { tcp, udp } = resolveGameFilterPorts(getDataDir())
+    const dataDir = getDataDir()
+    const binDir = getBinDir()
+    const listsDir = getListsDir()
+    const { tcp, udp } = resolveGameFilterPorts(dataDir)
+    const zapret2 = usesZapret2(s.args)
     // Direct spawn (no shell): strip the .bat-era quotes, otherwise the engine
     // receives literal `"` inside argv and fails to open list/bin files.
-    const rawArgs = materializeArgsForSpawn(s.args, { binDir: getBinDir(), listsDir: getListsDir(), gameTcp: tcp, gameUdp: udp })
-    if (isLinux()) {
+    const rawArgs = materializeArgsForSpawn(s.args, { binDir, listsDir, luaDir: path.join(dataDir, 'lua'), gameTcp: tcp, gameUdp: udp })
+    const linux = isLinux()
+    const exe = linux ? resolveNfqwsPath(dataDir, zapret2) : path.join(binDir, engineBinaryName(zapret2))
+    if (path.isAbsolute(exe) && !fs.existsSync(exe)) throw new Error(`Engine binary not found: ${exe}`)
+    let args = rawArgs
+    let cleanup: (() => Promise<void>) | null = null
+    if (linux) {
       if (!(await hasRootPrivilege())) {
         throw new Error('Root privileges are required for the foreground test. Grant root access first.')
       }
-      // Linux nfqws rejects Windows-only --wf-* and runs in foreground
-      // (no --daemon) so output streams back to the UI. --user drops root
-      // to the desktop user (700 $HOME is unreadable for nobody).
-      const args = [...stripWfArgs(rawArgs).map((a) => a.replace(/"/g, '')), ...linuxDropUserArgs()]
-      const exe = resolveNfqwsPath(getDataDir())
-      if (path.isAbsolute(exe) && !fs.existsSync(exe)) {
-        throw new Error(`nfqws not found in ${getBinDir()} — update the DPI engine first`)
+      if (await isNfqwsRunning()) throw new Error('Stop zapret before running a foreground test')
+      const built = buildLinuxTesterArgs(rawArgs, zapret2)
+      if (!built.ok) throw new Error(built.error)
+      ensureListFilesExist(listsDir, built.args, (t) => sendLog('winws', 'info', t))
+      try {
+        await setupNftables(built.tcp, built.udp, getLinuxInterface(dataDir))
+      } catch (e) {
+        await clearNftables(true).catch(() => undefined)
+        throw e
       }
-      ensureListFilesExist(getListsDir(), args, (t) => sendLog('winws', 'info', t))
-      sendLog('winws', 'info', `Starting foreground test: nfqws ${args.map(quoteArg).join(' ')}`)
-      const proc = spawnPrivileged(exe, args, getBinDir())
-      testProc = proc
-      proc.stdout?.on('data', (d: Buffer) => safeSend(IPC.onTestOutput, { stream: 'stdout', text: String(d) }))
-      proc.stderr?.on('data', (d: Buffer) => safeSend(IPC.onTestOutput, { stream: 'stderr', text: String(d) }))
-      proc.on('error', (e) => {
-        sendLog('winws', 'error', `Test process failed to start: ${String(e).slice(0, 300)}`)
-        if (testProc === proc) testProc = null
-        safeSend(IPC.onTestOutput, { stream: 'exit', text: '1' })
-      })
-      proc.on('exit', (code) => {
-        sendLog('winws', 'info', `Test process exited with code ${code}`)
-        if (testProc === proc) testProc = null
-        safeSend(IPC.onTestOutput, { stream: 'exit', text: String(code ?? '') })
-      })
-      return true
+      args = built.args
+      let clearing: Promise<void> | undefined
+      cleanup = () => (clearing ??= clearNftables(true).catch(() => undefined))
+      linuxTestCleanup = cleanup
+    } else {
+      ensureListFilesExist(listsDir, args, (t) => sendLog('winws', 'info', t))
     }
-    const args = rawArgs
-    const exe = path.join(getBinDir(), WINWS_EXE)
-    if (!fs.existsSync(exe)) throw new Error(`winws.exe not found in ${getBinDir()}`)
-    ensureListFilesExist(getListsDir(), args, (t) => sendLog('winws', 'info', t))
-    sendLog('winws', 'info', `Starting foreground test: winws.exe ${args.map(quoteArg).join(' ')}`)
-    const proc = spawnLong(exe, args, getBinDir())
+    sendLog('winws', 'info', `Starting foreground test: ${path.basename(exe)} ${args.map(quoteArg).join(' ')}`)
+    const proc = linux ? spawnPrivileged(exe, args, binDir) : spawnLong(exe, args, binDir)
     testProc = proc
+    const finish = (): void => {
+      if (testProc === proc) testProc = null
+      if (cleanup) void cleanup().then(() => {
+        if (linuxTestCleanup === cleanup) linuxTestCleanup = null
+      })
+    }
     proc.stdout?.on('data', (d: Buffer) => safeSend(IPC.onTestOutput, { stream: 'stdout', text: String(d) }))
     proc.stderr?.on('data', (d: Buffer) => safeSend(IPC.onTestOutput, { stream: 'stderr', text: String(d) }))
     proc.on('error', (e) => {
       // ENOENT (missing winws.exe / AV quarantine) otherwise throws an
       // unhandled 'error' event and crashes the main process.
       sendLog('winws', 'error', `Test process failed to start: ${String(e).slice(0, 300)}`)
-      if (testProc === proc) testProc = null
+      finish()
       safeSend(IPC.onTestOutput, { stream: 'exit', text: '1' })
     })
     proc.on('exit', (code) => {
       sendLog('winws', 'info', `Test process exited with code ${code}`)
       // Only clear our own reference: a newer test may already be running
       // (stopTestInternal kills without waiting for 'exit').
-      if (testProc === proc) testProc = null
+      finish()
       safeSend(IPC.onTestOutput, { stream: 'exit', text: String(code ?? '') })
     })
     return true
-  })
+  }
 
   ipcMain.handle(IPC.stopTest, async () => {
-    await stopTestInternalAsync()
+    await stopTestInternal()
     return true
   })
 
@@ -578,8 +592,7 @@ export function registerIpcHandlers(): void {
   })
 
   ipcMain.handle(IPC.configTesterStart, async (_e, strategyIds: string[], mode: ConfigTestMode) => {
-    if (configTesterAbort) throw new Error('Config tester is already running — stop it first')
-    stopTestInternal()
+    if (configTesterAbort || foregroundTestStarting) throw new Error('Another test is starting or running')
     const all = listStrategies()
     const picked = Array.isArray(strategyIds) && strategyIds.length > 0
       ? all.filter((s) => strategyIds.includes(s.id))
@@ -588,6 +601,7 @@ export function registerIpcHandlers(): void {
     if (mode !== 'standard' && mode !== 'dpi') throw new Error(`Invalid test mode: ${String(mode).slice(0, 20)}`)
     const abort = new AbortController()
     configTesterAbort = abort
+    await stopTestInternal()
     sendLog('app', 'info', `Starting native config tests (${mode}, ${picked.length} configs)...`)
     // Run in background: progress streams via onConfigTesterEvent + onLog.
     void runConfigTests({
@@ -769,7 +783,7 @@ export function registerIpcHandlers(): void {
   ipcMain.handle(IPC.resetAppData, async () => {
     // A foreground winws test holds files in data/bin + lists open — kill it
     // first or the data-dir wipe below fails with EBUSY/EPERM.
-    stopTestInternal()
+    await stopTestInternal()
     try {
       configTesterAbort?.abort()
     } catch {
@@ -921,9 +935,10 @@ export function normalizeLogCategory(value: unknown): LogCategory {
   return value === 'zapret' || value === 'tg-proxy' || value === 'app' ? value : 'all'
 }
 
-function stopTestInternal(): void {
+async function stopTestInternal(): Promise<void> {
   const proc = testProc
   testProc = null
+  const cleanup = linuxTestCleanup
   if (proc && !proc.killed) {
     try {
       proc.kill()
@@ -937,22 +952,13 @@ function stopTestInternal(): void {
     }
     if (isLinux() && typeof proc.pid === 'number' && proc.pid > 0) {
       // Privileged nfqws test runs under pkexec/sudo: also ask root to reap it.
-      void runPrivileged('kill', ['-KILL', String(proc.pid)], 8000).catch(() => undefined)
-      void runPrivileged('pkill', ['-f', NFQWS_MATCH_PATTERN], 8000).catch(() => undefined)
+      await runPrivileged('pkill', ['-f', NFQWS_MATCH_PATTERN], 8000).catch(() => undefined)
     }
     sendLog('winws', 'info', 'Test process stopped.')
   }
-}
-
-/** Async variant used by IPC stop (waits for the privileged reap on Linux). */
-async function stopTestInternalAsync(): Promise<void> {
-  stopTestInternal()
-  if (isLinux()) {
-    try {
-      await runPrivileged('pkill', ['-f', NFQWS_MATCH_PATTERN], 8000)
-    } catch {
-      /* nothing running */
-    }
+  if (cleanup) {
+    await cleanup()
+    if (linuxTestCleanup === cleanup) linuxTestCleanup = null
   }
 }
 
@@ -961,7 +967,7 @@ async function stopTestInternalAsync(): Promise<void> {
  * Called on app exit so no orphaned winws.exe survives a quit.
  */
 export function stopAllTesting(): void {
-  stopTestInternal()
+  void stopTestInternal()
   try {
     configTesterAbort?.abort()
   } catch {

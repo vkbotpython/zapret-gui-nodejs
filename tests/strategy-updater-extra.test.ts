@@ -37,6 +37,12 @@ beforeEach(() => {
 })
 
 describe('compareVersions garbage safety', () => {
+  it('orders release candidates before the final release', () => {
+    expect(compareVersions('2.0.0-rc10', '2.0.0-rc2')).toBe(1)
+    expect(compareVersions('v2.0.0', '2.0.0-rc2')).toBe(1)
+    expect(compareVersions('1.10.4', '2.0.0-rc2')).toBe(-1)
+  })
+
   it('garbage equals any version (NaN-safe 0)', () => {
     expect(compareVersions('html', '1.0')).toBe(0)
     expect(compareVersions('', '')).toBe(0)
@@ -59,7 +65,7 @@ describe('engine tags', () => {
   })
 
   it('engineAssetUrl throws on invalid', () => {
-    expect(engineAssetUrl('v72.13')).toContain('zapret-v72.13.zip')
+    expect(engineAssetUrl('v1.0.7')).toContain('zapret2-v1.0.7.zip')
     expect(() => engineAssetUrl('nope')).toThrow(/Invalid engine tag/)
   })
 
@@ -76,14 +82,14 @@ describe('parseEngineReleases', () => {
     const json = [
       { tag_name: 'v2', name: 'R2', published_at: '2024-01-02', html_url: 'https://x/2', assets: [] },
       { tag_name: 'bad', name: 'Bad' },
-      { tag_name: 'v1', assets: [{ name: 'zapret-v1.zip', browser_download_url: 'https://cdn/v1.zip' }] },
+      { tag_name: 'v1', assets: [{ name: 'zapret2-v1.zip', browser_download_url: 'https://cdn/v1.zip' }] },
       null,
       'str'
     ]
     const out = parseEngineReleases(json, 10)
     expect(out.map((r) => r.tag)).toEqual(['v2', 'v1'])
     expect(out[1].zipUrl).toBe('https://cdn/v1.zip')
-    expect(out[0].zipUrl).toContain('zapret-v2.zip')
+    expect(out[0].zipUrl).toContain('zapret2-v2.zip')
     expect(parseEngineReleases(json, 1)).toHaveLength(1)
     expect(parseEngineReleases('nope')).toEqual([])
   })
