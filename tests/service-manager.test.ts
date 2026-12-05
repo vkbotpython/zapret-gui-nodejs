@@ -13,7 +13,7 @@ vi.mock('node:child_process', async (importOriginal) => {
 })
 
 import { execFile } from 'node:child_process'
-import { parseScState, mapServiceStatus, queryServiceState, getIPSetMode, setIPSetMode, getGameFilterMode, setGameFilterMode, resolveGameFilterPorts, readGameFilterFile, validateGameFilterRange, expandEnvVars, normalizeWindowsPath, extractExePathFromImagePath, detectServiceOwnership, friendlyServiceError, buildServiceImagePath, quoteImagePathForSc } from '../src/main/service-manager'
+import { parseScState, mapServiceStatus, queryServiceState, getIPSetMode, setIPSetMode, getGameFilterMode, setGameFilterMode, resolveGameFilterPorts, readGameFilterFile, readYoutubeWsMode, setYoutubeWsMode, validateGameFilterRange, expandEnvVars, normalizeWindowsPath, extractExePathFromImagePath, detectServiceOwnership, friendlyServiceError, buildServiceImagePath, quoteImagePathForSc } from '../src/main/service-manager'
 import { compareVersions } from '../src/main/strategy-updater'
 
 const execFileMock = execFile as unknown as ReturnType<typeof vi.fn>
@@ -191,6 +191,25 @@ describe('getGameFilterMode / setGameFilterMode', () => {
     setGameFilterMode(dir, 'udp')
     expect(resolveGameFilterPorts(dir)).toEqual({ tcp: '12', udp: '4000-5000', mode: 'udp' })
     expect(readGameFilterFile(dir).tcpRange).toBe('2000-3000')
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+})
+
+describe('YouTube WS mode', () => {
+  it('defaults to ws-disorder when the flag file is missing', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zapret-ytws-'))
+    expect(readYoutubeWsMode(dir)).toBe('ws-disorder')
+    fs.rmSync(dir, { recursive: true, force: true })
+  })
+
+  it('round-trips every mode and treats invalid files as disabled', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'zapret-ytws-'))
+    for (const mode of ['disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2'] as const) {
+      setYoutubeWsMode(dir, mode)
+      expect(readYoutubeWsMode(dir)).toBe(mode)
+    }
+    fs.writeFileSync(path.join(dir, 'utils', 'youtube_ws.enabled'), 'mode=bogus\n', 'utf8')
+    expect(readYoutubeWsMode(dir)).toBe('disabled')
     fs.rmSync(dir, { recursive: true, force: true })
   })
 })

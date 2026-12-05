@@ -11,9 +11,9 @@ import path from 'node:path'
 import { runCmd, runPowershell } from './exec'
 import { getBinDir, getBundledAssetsDir, getListsDir } from './paths'
 import { materializeArgs, quoteArg, extractListFileRefs, stubContentForListFile, usesZapret2 } from './strategy-parser'
-import { SERVICE_NAME, WINDIVERT_SERVICE, WINWS_IMAGES, CONFLICTING_SERVICES } from '../shared/constants'
+import { SERVICE_NAME, WINDIVERT_SERVICE, WINWS_IMAGES, CONFLICTING_SERVICES, YOUTUBE_WS_FLAG } from '../shared/constants'
 import { engineBinaryName } from './platform'
-import type { GameFilterMode, IPSetMode, ServiceOwnership, ServiceState, StatusSnapshot, Strategy } from '../shared/types'
+import type { GameFilterMode, IPSetMode, ServiceOwnership, ServiceState, StatusSnapshot, Strategy, YoutubeWSMode } from '../shared/types'
 import { translate, type Locale } from '../shared/i18n'
 
 // Re-exported so renderer-adjacent code can import from one place.
@@ -333,6 +333,35 @@ export function setGameFilterMode(dataDir: string, mode: GameFilterMode): void {
   }
 }
 
+const YOUTUBE_WS_MODES: readonly YoutubeWSMode[] = ['disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2']
+
+/**
+ * Read the `youtube_ws.enabled` flag file.
+ * Mirrors service.bat: a missing file means the upstream default
+ * (`ws-disorder`, enabled); an existing file without a valid `mode=` means
+ * disabled. Pure file read.
+ */
+export function readYoutubeWsMode(dataDir: string): YoutubeWSMode {
+  const file = path.join(dataDir, 'utils', YOUTUBE_WS_FLAG)
+  let content: string
+  try {
+    content = fs.readFileSync(file, 'utf8')
+  } catch {
+    return 'ws-disorder'
+  }
+  const m = /^\s*mode\s*=\s*([a-z0-9-]+)\s*$/im.exec(content)
+  const mode = m?.[1]?.toLowerCase()
+  return YOUTUBE_WS_MODES.includes(mode as YoutubeWSMode) ? (mode as YoutubeWSMode) : 'disabled'
+}
+
+/** Persist the YouTube WS mode in the flag file understood by service.bat. */
+export function setYoutubeWsMode(dataDir: string, mode: YoutubeWSMode): void {
+  if (!YOUTUBE_WS_MODES.includes(mode)) throw new Error(`Invalid YouTube WS mode: ${String(mode).slice(0, 32)}`)
+  const file = path.join(dataDir, 'utils', YOUTUBE_WS_FLAG)
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  fs.writeFileSync(file, `mode=${mode}\n`, 'utf8')
+}
+
 /**
  * Pre-flight for engine launches (both platforms): every `--hostlist*=` /
  * `--ipset*=` file referenced by the materialized args must exist — the
@@ -516,7 +545,14 @@ export async function installStrategy(
   const binDir = getBinDir()
   const listsDir = getListsDir()
   const { tcp, udp } = resolveGameFilterPorts(dataDir)
-  const args = materializeArgs(strategy.args, { binDir, listsDir, luaDir: path.join(dataDir, 'lua'), gameTcp: tcp, gameUdp: udp }).map(quoteArg)
+  const args = materializeArgs(strategy.args, {
+    binDir,
+    listsDir,
+    luaDir: path.join(dataDir, 'lua'),
+    gameTcp: tcp,
+    gameUdp: udp,
+    youtubeWsMode: readYoutubeWsMode(dataDir)
+  }).map(quoteArg)
   const exe = path.join(binDir, engineBinaryName(usesZapret2(strategy.args)))
   if (!fs.existsSync(exe)) throw new Error(`Engine binary not found: ${exe}`)
   ensureListFilesExist(listsDir, args, onLog)

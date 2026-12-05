@@ -20,7 +20,7 @@ import os from 'node:os'
 import path from 'node:path'
 import { materializeArgsForSpawn, usesZapret2 } from './strategy-parser'
 import { NFQWS2_BIN, NFQWS_BIN } from '../shared/constants'
-import { resolveGameFilterPorts, ensureListFilesExist } from './service-manager'
+import { resolveGameFilterPorts, ensureListFilesExist, readYoutubeWsMode } from './service-manager'
 import { runPrivileged, ensureRootPrivilege } from './linux-privilege'
 import type { ServiceOwnership, ServiceState, StatusSnapshot, Strategy } from '../shared/types'
 
@@ -491,7 +491,12 @@ export async function installLinuxStrategy(
   const iface = sanitizeInterface(opts.interface ?? getLinuxInterface(opts.dataDir))
   const { tcp: gameTcp, udp: gameUdp } = resolveGameFilterPorts(opts.dataDir)
   const materialized = materializeArgsForSpawn(strategy.args, {
-    binDir: opts.binDir, listsDir: opts.listsDir, luaDir: path.join(opts.dataDir, 'lua'), gameTcp, gameUdp
+    binDir: opts.binDir,
+    listsDir: opts.listsDir,
+    luaDir: path.join(opts.dataDir, 'lua'),
+    gameTcp,
+    gameUdp,
+    youtubeWsMode: readYoutubeWsMode(opts.dataDir)
   })
   const zapret2 = usesZapret2(strategy.args)
   const { tcp, udp } = parseWfPorts(materialized)

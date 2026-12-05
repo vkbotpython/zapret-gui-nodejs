@@ -106,6 +106,7 @@ export const LOG_BUFFER_LIMITS: Record<'app' | 'zapret' | 'tg-proxy', number> = 
 export const LOG_TOTAL_LIMIT = LOG_BUFFER_LIMITS.app + LOG_BUFFER_LIMITS.zapret + LOG_BUFFER_LIMITS['tg-proxy']
 
 export const GAME_FILTER_FLAG = 'game_filter.enabled'
+export const YOUTUBE_WS_FLAG = 'youtube_ws.enabled'
 export const CHECK_UPDATES_FLAG = 'check_updates.enabled'
 export const BYPASS_CHECK_TIMEOUT_MS = 10000
 /** Max user-defined sites in the dashboard bypass check. */

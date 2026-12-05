@@ -10,7 +10,7 @@
  *   placeholders (the GUI substitutes real paths / filter values at apply time).
  * @module main/strategy-parser
  */
-import type { ParsedStrategy, Strategy } from '../shared/types'
+import type { ParsedStrategy, Strategy, YoutubeWSMode } from '../shared/types'
 
 const CHDIR_OPTION = /^"?--chdir(?:=|"?$)/i
 const ZAPRET2_OPTION = /^"?--(?:lua-init|lua-desync|template|import|payload|blob|wf-(?:tcp|udp)-(?:in|out))=/i
@@ -65,6 +65,9 @@ export function substitutePlaceholders(token: string): string {
     .replace(/%GameFilterTCP%/gi, '<GAME_TCP>')
     .replace(/%GameFilterUDP%/gi, '<GAME_UDP>')
     .replace(/%GameFilter%/gi, '<GAME>')
+    // service.bat expands these into a whole argument group at install time.
+    .replace(/%YoutubeWSOptions%/gi, '<YOUTUBE_WS_OPTIONS>')
+    .replace(/%YoutubeWSProfile%/gi, '<YOUTUBE_WS_PROFILE>')
   // "%BIN%foo.bin" style quoted absolute paths referencing the install dir.
   t = t.replace(/"<ROOT>\//g, '"<ROOT>/')
   return t
@@ -179,24 +182,72 @@ export function parseBatContent(content: string, fileName: string): ParsedStrate
   return { strategy, warnings }
 }
 
+/** ClientHello actions per YouTube WS mode (mirrors service.bat). */
+const YOUTUBE_WS_ACTIONS: Record<Exclude<YoutubeWSMode, 'disabled'>, string> = {
+  'ws-fake':
+    '--lua-desync=fake:blob=gz:tcp_seq=-10000:tcp_ack=-66000:ip_id=zero:repeats=5 --lua-desync=multidisorder:pos=1,midsld:ip_id=zero',
+  'ws-disorder': '--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero',
+  'ws-disorder2': '--lua-desync=multidisorder:pos=1,sld+2,midsld+2,endhost-3:ip_id=zero'
+}
+
+/**
+ * Expand `%YoutubeWSOptions%` / `%YoutubeWSProfile%` exactly like service.bat.
+ * Returns complete argv tokens (the placeholders stand for several args).
+ * Pure.
+ */
+export function youtubeWsArgs(
+  mode: YoutubeWSMode,
+  luaDir: string
+): { options: string[]; profile: string[] } {
+  if (mode === 'disabled') return { options: [], profile: [] }
+  const options = [
+    '--wf-tcp-empty=1',
+    '--ipcache-hostname=1',
+    `--lua-init=@"${luaDir}/wssize-compensate.lua"`,
+    `--lua-init=@"${luaDir}/wssize-retry.lua"`,
+    ...(mode === 'ws-fake' ? ['--blob=gz:0x00000000'] : [])
+  ]
+  const profile = tokenizeCommandLine(
+    '--name=GooglevideoWS --filter-tcp=443 --hostlist-domains=googlevideo.com --payload=all ' +
+      '--in-range=-s1 --lua-desync=wssize_first_retry --lua-desync=wssize_compensate ' +
+      '--in-range=x --lua-desync=wssize:wsize=1:scale=1 --payload=tls_client_hello ' +
+      `${YOUTUBE_WS_ACTIONS[mode]} --new`
+  )
+  return { options, profile }
+}
+
 /**
  * Materialize placeholders into real CLI args for the current machine.
  * @param gameTcp e.g. `1024-65535` or `12`
  */
 export function materializeArgs(
   args: string[],
-  opts: { binDir: string; listsDir: string; luaDir?: string; gameTcp: string; gameUdp: string }
+  opts: {
+    binDir: string
+    listsDir: string
+    luaDir?: string
+    gameTcp: string
+    gameUdp: string
+    /** Current YouTube WS mode; upstream default is `ws-disorder`. */
+    youtubeWsMode?: YoutubeWSMode
+  }
 ): string[] {
-  const materialized = args.map((a) =>
-    a
-      .split('<BIN>').join(opts.binDir)
-      .split('<LISTS>').join(opts.listsDir)
-      .split('<LUA>').join(opts.luaDir ?? '<LUA>')
-      .split('<GAME_TCP>').join(opts.gameTcp)
-      .split('<GAME_UDP>').join(opts.gameUdp)
-      .split('<GAME>').join(opts.gameTcp)
-      .split('<ROOT>').join(opts.binDir)
-  )
+  const yt = youtubeWsArgs(opts.youtubeWsMode ?? 'ws-disorder', opts.luaDir ?? '<LUA>')
+  const materialized = args.flatMap((a) => {
+    const bare = a.replace(/^"+|"+$/g, '').toLowerCase()
+    if (bare === '<youtube_ws_options>' || bare === '%youtubewsoptions%') return yt.options
+    if (bare === '<youtube_ws_profile>' || bare === '%youtubewsprofile%') return yt.profile
+    return [
+      a
+        .split('<BIN>').join(opts.binDir)
+        .split('<LISTS>').join(opts.listsDir)
+        .split('<LUA>').join(opts.luaDir ?? '<LUA>')
+        .split('<GAME_TCP>').join(opts.gameTcp)
+        .split('<GAME_UDP>').join(opts.gameUdp)
+        .split('<GAME>').join(opts.gameTcp)
+        .split('<ROOT>').join(opts.binDir)
+    ]
+  })
   // The upstream blobs.lua resolves payloads relative to the engine directory.
   // A Windows service otherwise inherits System32, and Linux may inherit /.
   return usesZapret2(args) && !args.some((arg) => CHDIR_OPTION.test(arg))

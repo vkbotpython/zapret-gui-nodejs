@@ -2,7 +2,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react'
 import { useUi } from '../store'
 import { Badge, Btn, Card, Code, Row, Spinner } from '../components/ui'
-import type { GameFilterMode, IPSetMode, Strategy } from '../../shared/types'
+import type { GameFilterMode, IPSetMode, Strategy, YoutubeWSMode } from '../../shared/types'
 import type { I18nKey } from '../../shared/i18n'
 import { splitStrategyName as splitName } from '../lib/ui-logic'
 
@@ -470,6 +470,21 @@ const GAME_VALUES: GameFilterMode[] = ['disabled', 'all', 'tcp', 'udp']
 
 const IPSET_VALUES: IPSetMode[] = ['none', 'loaded', 'any']
 
+const YOUTUBE_WS_VALUES: YoutubeWSMode[] = ['disabled', 'ws-fake', 'ws-disorder', 'ws-disorder2']
+
+function youtubeWsLabel(t: (k: I18nKey) => string, v: YoutubeWSMode): string {
+  switch (v) {
+    case 'disabled':
+      return t('settings.youtubeWsDisabled')
+    case 'ws-fake':
+      return t('settings.youtubeWsFake')
+    case 'ws-disorder':
+      return t('settings.youtubeWsDisorder')
+    case 'ws-disorder2':
+      return t('settings.youtubeWsDisorder2')
+  }
+}
+
 function gameLabel(t: (k: I18nKey) => string, v: GameFilterMode): string {
   switch (v) {
     case 'disabled':
@@ -502,6 +517,7 @@ function ipsetLabel(t: (k: I18nKey) => string, v: IPSetMode): string {
 function TuningCards(): React.JSX.Element {
   const { t, setError, status } = useUi()
   const [game, setGame] = useState<GameFilterMode>('disabled')
+  const [youtubeWs, setYoutubeWs] = useState<YoutubeWSMode>('ws-disorder')
   const [ipset, setIpset] = useState<IPSetMode>('none')
   const [fakes, setFakes] = useState<{ discordActive: string | null; gameActive: string | null; all: string[] }>({
     discordActive: null,
@@ -514,12 +530,14 @@ function TuningCards(): React.JSX.Element {
   useEffect(() => {
     void (async () => {
       try {
-        const [g, i, f] = await Promise.all([
+        const [g, y, i, f] = await Promise.all([
           window.zapret.getGameFilter(),
+          window.zapret.getYoutubeWS(),
           window.zapret.getIPSetMode(),
           window.zapret.listFakes()
         ])
         setGame(g)
+        setYoutubeWs(y)
         setIpset(i)
         setFakes(f)
         setDiscordFake(f.discordActive ?? f.all[0] ?? '')
@@ -556,6 +574,24 @@ function TuningCards(): React.JSX.Element {
               })}
             >
               {gameLabel(t, v)}
+            </Btn>
+          ))}
+        </div>
+      </Card>
+
+      <Card title={t('settings.youtubeWs')}>
+        <div className="flex flex-wrap gap-2">
+          {YOUTUBE_WS_VALUES.map((v) => (
+            <Btn
+              key={v}
+              variant={youtubeWs === v ? 'primary' : 'secondary'}
+              disabled={disabled}
+              onClick={() => void wrap(async () => {
+                await window.zapret.setYoutubeWS(v)
+                setYoutubeWs(v)
+              })}
+            >
+              {youtubeWsLabel(t, v)}
             </Btn>
           ))}
         </div>

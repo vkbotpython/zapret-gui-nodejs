@@ -9,7 +9,7 @@ import type { ChildProcess } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { IPC } from '../shared/types'
-import type { AppSettings, GameFilterMode, IPSetMode, LogCategory, RelaunchAdminResult, Strategy, TgProxySettings } from '../shared/types'
+import type { AppSettings, GameFilterMode, IPSetMode, LogCategory, RelaunchAdminResult, Strategy, TgProxySettings, YoutubeWSMode } from '../shared/types'
 import {
   getStatus,
   installStrategy,
@@ -18,6 +18,8 @@ import {
   stopService,
   getGameFilterMode,
   setGameFilterMode,
+  readYoutubeWsMode,
+  setYoutubeWsMode,
   getIPSetMode,
   setIPSetMode,
   getAutoUpdateCheck,
@@ -342,7 +344,14 @@ export function registerIpcHandlers(): void {
     const zapret2 = usesZapret2(s.args)
     // Direct spawn (no shell): strip the .bat-era quotes, otherwise the engine
     // receives literal `"` inside argv and fails to open list/bin files.
-    const rawArgs = materializeArgsForSpawn(s.args, { binDir, listsDir, luaDir: path.join(dataDir, 'lua'), gameTcp: tcp, gameUdp: udp })
+    const rawArgs = materializeArgsForSpawn(s.args, {
+  binDir,
+  listsDir,
+  luaDir: path.join(dataDir, 'lua'),
+  gameTcp: tcp,
+  gameUdp: udp,
+  youtubeWsMode: readYoutubeWsMode(dataDir)
+})
     const linux = isLinux()
     const exe = linux ? resolveNfqwsPath(dataDir, zapret2) : path.join(binDir, engineBinaryName(zapret2))
     if (path.isAbsolute(exe) && !fs.existsSync(exe)) throw new Error(`Engine binary not found: ${exe}`)
@@ -409,6 +418,16 @@ export function registerIpcHandlers(): void {
     }
     setGameFilterMode(getDataDir(), mode)
     sendLog('app', 'info', `Game filter → ${mode}. Restart zapret to apply.`)
+    return true
+  })
+
+  ipcMain.handle(IPC.getYoutubeWS, async () => readYoutubeWsMode(getDataDir()))
+  ipcMain.handle(IPC.setYoutubeWS, async (_e, mode: YoutubeWSMode) => {
+    if (mode !== 'disabled' && mode !== 'ws-fake' && mode !== 'ws-disorder' && mode !== 'ws-disorder2') {
+      throw new Error(`Invalid YouTube WS mode: ${String(mode).slice(0, 50)}`)
+    }
+    setYoutubeWsMode(getDataDir(), mode)
+    sendLog('app', 'info', `YouTube WS → ${mode}. Restart zapret to apply.`)
     return true
   })
 

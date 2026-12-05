@@ -22,6 +22,9 @@ export type AppTheme = 'dark' | 'light' | 'auto'
 /** Game filter modes (mirrors service.bat `game_filter.enabled` flag file). */
 export type GameFilterMode = 'disabled' | 'all' | 'tcp' | 'udp'
 
+/** YouTube WS modes (mirrors service.bat `youtube_ws.enabled` flag file). */
+export type YoutubeWSMode = 'disabled' | 'ws-fake' | 'ws-disorder' | 'ws-disorder2'
+
 /** IPSet filter modes derived from `lists/ipset-all.txt` content. */
 export type IPSetMode = 'none' | 'loaded' | 'any'
 
@@ -399,6 +402,8 @@ export const IPC = {
   stopTest: 'zapret:stop-test',
   getGameFilter: 'zapret:get-game-filter',
   setGameFilter: 'zapret:set-game-filter',
+  getYoutubeWS: 'zapret:get-youtube-ws',
+  setYoutubeWS: 'zapret:set-youtube-ws',
   getIPSetMode: 'zapret:get-ipset-mode',
   setIPSetMode: 'zapret:set-ipset-mode',
   getAutoUpdateCheck: 'zapret:get-auto-update-check',

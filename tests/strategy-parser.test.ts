@@ -75,6 +75,32 @@ describe('materializeArgs', () => {
     })
     expect(out).toEqual(['"C:\\d\\bin/a.bin"', '"C:\\d\\lists/l.txt"', '1024-65535', '12'])
   })
+
+  it('expands YouTube WS placeholders into real argv groups', () => {
+    const base = {
+      binDir: 'C:\\d\\bin',
+      listsDir: 'C:\\d\\lists',
+      luaDir: 'C:\\d\\lua',
+      gameTcp: '12',
+      gameUdp: '12'
+    }
+    const out = materializeArgs(['"%YoutubeWSOptions%"', '%YoutubeWSProfile%'], {
+      ...base,
+      youtubeWsMode: 'ws-disorder'
+    })
+    expect(out).toContain('--wf-tcp-empty=1')
+    expect(out).toContain('--ipcache-hostname=1')
+    expect(out).toContain('--lua-init=@"C:\\d\\lua/wssize-compensate.lua"')
+    expect(out).toContain('--name=GooglevideoWS')
+    expect(out).toContain('--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero')
+    expect(out).not.toContain('%YoutubeWSOptions%')
+
+    const fake = materializeArgs(['%YoutubeWSOptions%'], { ...base, youtubeWsMode: 'ws-fake' })
+    expect(fake).toContain('--blob=gz:0x00000000')
+
+    const off = materializeArgs(['%YoutubeWSOptions%', '%YoutubeWSProfile%'], { ...base, youtubeWsMode: 'disabled' })
+    expect(off).toEqual([])
+  })
 })
 
 describe('materializeArgsForSpawn', () => {

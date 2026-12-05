@@ -30,7 +30,8 @@ import type {
   TgProxyStatus,
   TrayPage,
   UpdateInfo,
-  UserListMeta
+  UserListMeta,
+  YoutubeWSMode
 } from '../shared/types'
 
 export interface TestOutput {
@@ -56,6 +57,8 @@ const api = {
   stopTest: (): Promise<boolean> => ipcRenderer.invoke(IPC.stopTest),
   getGameFilter: (): Promise<GameFilterMode> => ipcRenderer.invoke(IPC.getGameFilter),
   setGameFilter: (mode: GameFilterMode): Promise<boolean> => ipcRenderer.invoke(IPC.setGameFilter, mode),
+  getYoutubeWS: (): Promise<YoutubeWSMode> => ipcRenderer.invoke(IPC.getYoutubeWS),
+  setYoutubeWS: (mode: YoutubeWSMode): Promise<boolean> => ipcRenderer.invoke(IPC.setYoutubeWS, mode),
   getIPSetMode: (): Promise<IPSetMode> => ipcRenderer.invoke(IPC.getIPSetMode),
   setIPSetMode: (mode: IPSetMode): Promise<boolean> => ipcRenderer.invoke(IPC.setIPSetMode, mode),
   getAutoUpdateCheck: (): Promise<boolean> => ipcRenderer.invoke(IPC.getAutoUpdateCheck),

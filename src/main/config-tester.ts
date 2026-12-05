@@ -21,7 +21,7 @@ import os from 'node:os'
 import { spawn, type ChildProcess } from 'node:child_process'
 import type { Strategy, ConfigTestMode, ConfigTesterAnalyticsRow, ConfigTesterEvent, ServiceState } from '../shared/types'
 import { run, runCmd, runPowershell, isAdmin, killPidTree } from './exec'
-import { queryServiceState, isWinwsRunning, resolveGameFilterPorts, ensureListFilesExist } from './service-manager'
+import { queryServiceState, isWinwsRunning, resolveGameFilterPorts, ensureListFilesExist, readYoutubeWsMode } from './service-manager'
 import { materializeArgsForSpawn, usesZapret2 } from './strategy-parser'
 import { engineBinaryName, isLinux } from './platform'
 import { WINWS_IMAGES, WINDIVERT_SERVICE } from '../shared/constants'
@@ -887,7 +887,14 @@ export async function runConfigTests(opts: RunConfigTestsOptions): Promise<{ bes
         emit({ kind: 'log', level: 'error', text: `Engine not found: ${exe} (${s.name}). Skipping...` })
         continue
       }
-      const rawArgs = materializeArgsForSpawn(s.args, { binDir, listsDir, luaDir: path.join(dataDir, 'lua'), gameTcp: tcp, gameUdp: udp })
+      const rawArgs = materializeArgsForSpawn(s.args, {
+  binDir,
+  listsDir,
+  luaDir: path.join(dataDir, 'lua'),
+  gameTcp: tcp,
+  gameUdp: udp,
+  youtubeWsMode: readYoutubeWsMode(dataDir)
+})
       // Linux: nfqws only sees packets via NFQUEUE, so every strategy needs
       // its own nftables rules (parsed from --wf-* like the install flow)
       // plus --qnum/--fwmark pointing at them. --wf-* themselves are
