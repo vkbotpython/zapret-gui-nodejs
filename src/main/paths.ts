@@ -11,6 +11,7 @@ import path from 'node:path'
 import fs from 'node:fs'
 import { engineBinaryName, isLinux } from './platform'
 import { ENGINE_VERSION_FILE, LINUX_ONLY_BIN_FILES, WINDOWS_ONLY_BIN_FILES } from '../shared/constants'
+import { compareVersions } from '../shared/version'
 import { usesZapret2 } from './strategy-parser'
 
 /** Read-only directory shipped inside the installer. */
@@ -24,6 +25,36 @@ export function getBundledAssetsDir(): string {
 /** Writable per-user data directory: `%APPDATA%/zapret-gui/data`. */
 export function getDataDir(): string {
   return path.join(app.getPath('appData'), 'zapret-gui', 'data')
+}
+
+/**
+ * Marker of the Zapret data version installed in the writable data dir.
+ * Written after a GitHub data update; compared against the bundled version
+ * on startup so an app update can refresh stale strategies exactly once
+ * (and a newer user update is never downgraded).
+ */
+export function getDataVersionPath(): string {
+  return path.join(getDataDir(), 'version.txt')
+}
+
+/** Installed data version, or '' when the marker does not exist yet. */
+export function readDataZapretVersion(): string {
+  try {
+    return fs.readFileSync(getDataVersionPath(), 'utf8').trim()
+  } catch {
+    return ''
+  }
+}
+
+/** Persist the installed data version (atomic-ish, bounded, best-effort callers). */
+export function writeDataZapretVersion(version: string): void {
+  const clean = String(version).trim()
+  if (!/^\d+(?:\.\d+)*[a-z0-9.\-]*$/i.test(clean)) return
+  const file = getDataVersionPath()
+  fs.mkdirSync(path.dirname(file), { recursive: true })
+  const tmp = `${file}.tmp-${process.pid}-${Date.now().toString(36)}`
+  fs.writeFileSync(tmp, `${clean}\n`, 'utf8')
+  fs.renameSync(tmp, file)
 }
 
 export function getBinDir(): string {
@@ -65,11 +96,27 @@ function copyDirRecursive(src: string, dest: string, shouldCopy: (dest: string) 
   }
 }
 
-/** Replace seeded Zapret 1 strategies, preserving explicit imports and refreshed Zapret 2 strategies. */
+/** Origin of a stored strategy JSON (`imported`, `bundled`, or unknown). */
+function strategyOrigin(file: string): string {
+  try {
+    const strategy = JSON.parse(fs.readFileSync(file, 'utf8')) as { origin?: unknown }
+    return typeof strategy.origin === 'string' ? strategy.origin : ''
+  } catch {
+    return ''
+  }
+}
+
+/** True for explicit user imports — never overwritten by seeding. */
+function isImportedStrategy(file: string): boolean {
+  return strategyOrigin(file) === 'imported'
+}
+
+/** Replace seeded Zapret 1 strategies, preserving explicit imports. */
 function isLegacyBundledStrategy(file: string): boolean {
+  if (isImportedStrategy(file)) return false
   try {
     const strategy = JSON.parse(fs.readFileSync(file, 'utf8'))
-    return strategy.origin !== 'imported' && Array.isArray(strategy.args) && !usesZapret2(strategy.args)
+    return Array.isArray(strategy.args) && !usesZapret2(strategy.args)
   } catch {
     return false
   }
@@ -103,13 +150,36 @@ export function ensureDataDirSeeded(): void {
       fs.mkdirSync(path.join(data, 'bin'), { recursive: true })
       fs.copyFileSync(version, path.join(data, 'bin', ENGINE_VERSION_FILE))
     }
+    // Bundled data changed (app update): refresh the seeded strategies too,
+    // otherwise existing installs keep the old pack forever ("nothing applied").
+    // A data version newer than the bundled one (GitHub update) is never downgraded.
+    let bundledVersion = ''
+    try {
+      bundledVersion = fs.readFileSync(path.join(bundled, 'service', 'version.txt'), 'utf8').trim()
+    } catch {
+      bundledVersion = ''
+    }
+    const dataVersion = readDataZapretVersion()
+    const refreshBundled = bundledVersion !== '' && (dataVersion === '' || compareVersions(bundledVersion, dataVersion) > 0)
     for (const sub of ['bin', 'lists', 'utils', 'lua', 'strategies']) {
       const src = path.join(bundled, sub)
       if (!fs.existsSync(src)) continue
       copyDirRecursive(src, path.join(data, sub), (to) => {
         if (sub === 'bin' && foreignFiles.some((name) => name.toLowerCase() === path.basename(to).toLowerCase())) return false
-        return !fs.existsSync(to) || (sub === 'strategies' && isLegacyBundledStrategy(to))
+        if (!fs.existsSync(to)) return true
+        if (sub !== 'strategies') return false
+        if (isImportedStrategy(to)) return false
+        // Zapret 1 packs are always migrated; modern packs only when the
+        // bundled data is newer than what is installed.
+        return isLegacyBundledStrategy(to) || refreshBundled
       })
+    }
+    if (refreshBundled) {
+      try {
+        writeDataZapretVersion(bundledVersion)
+      } catch {
+        /* best-effort: retried on the next launch */
+      }
     }
   }
   if (isLinux()) {

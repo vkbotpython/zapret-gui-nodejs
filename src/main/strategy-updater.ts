@@ -10,8 +10,9 @@ import https from 'node:https'
 import { execFile } from 'node:child_process'
 import { app } from 'electron'
 import { URLS, UPSTREAM_BRANCH, ENGINE_REPO, ENGINE_WIN64_DIR, ENGINE_FAKES_DIR, ENGINE_BIN_FILES, ENGINE_VERSION_FILE, NFQWS2_BIN, WINWS2_EXE, WINDOWS_ONLY_BIN_FILES, LINUX_ONLY_BIN_FILES } from '../shared/constants'
-import type { DownloadProgress, EngineRelease, EngineVersionInfo, UpdateInfo } from '../shared/types'
-import { getListsDir, getBinDir, getUtilsDir, getBundledAssetsDir } from './paths'
+import type { DownloadProgress, EngineRelease, EngineVersionInfo, Strategy, UpdateInfo } from '../shared/types'
+import { RELEASE_VERSION_PATTERN, compareVersions } from '../shared/version'
+import { getListsDir, getBinDir, getUtilsDir, getBundledAssetsDir, readDataZapretVersion, writeDataZapretVersion } from './paths'
 import { parseBatContent } from './strategy-parser'
 import { isLinux } from './platform'
 import { getIPSetMode, setIPSetMode } from './service-manager'
@@ -140,24 +141,8 @@ export function downloadFile(url: string, dest: string, onProgress?: ProgressCb,
   })
 }
 
-const RELEASE_VERSION_PATTERN = /^v?(\d+(?:\.\d+)*)(?:-([a-z0-9.-]+))?$/i
-
-/** Compare release tags, including Flowseal's `-rcN` prereleases. */
-export function compareVersions(a: string, b: string): number {
-  const aa = RELEASE_VERSION_PATTERN.exec(a.trim())
-  const bb = RELEASE_VERSION_PATTERN.exec(b.trim())
-  if (!aa || !bb) return 0
-  const pa = aa[1].split('.').map(Number)
-  const pb = bb[1].split('.').map(Number)
-  for (let i = 0; i < Math.max(pa.length, pb.length); i++) {
-    const x = pa[i] ?? 0
-    const y = pb[i] ?? 0
-    if (x > y) return 1
-    if (x < y) return -1
-  }
-  if (!aa[2] || !bb[2]) return Number(!aa[2]) - Number(!bb[2])
-  return Math.sign(aa[2].localeCompare(bb[2], 'en', { numeric: true }))
-}
+// Re-exported for unit tests / callers that imported it from this module.
+export { compareVersions }
 
 /**
  * Local zapret *data* version shipped with the app
@@ -175,9 +160,21 @@ export function getBundledZapretVersion(): string {
   return '0.0.0'
 }
 
+/**
+ * Version actually installed in the writable data dir (updated from GitHub),
+ * falling back to the version shipped with the app. Without this an update
+ * from an old install would keep comparing against the bundled version and
+ * forever report "update available" even after a successful update.
+ */
+export function getLocalZapretVersion(): string {
+  const dataVersion = readDataZapretVersion()
+  if (dataVersion) return dataVersion
+  return getBundledZapretVersion()
+}
+
 /** Compare with published Flowseal tags, including release candidates. */
 export async function checkZapretUpdates(): Promise<UpdateInfo> {
-  const localVersion = getBundledZapretVersion()
+  const localVersion = getLocalZapretVersion()
   let remoteVersion: string | null = null
   try {
     const releases = JSON.parse(await fetchText(URLS.releasesApi)) as Array<{ tag_name?: unknown; draft?: boolean }>
@@ -711,20 +708,35 @@ export async function updateStrategiesFromGithub(
 
   // GitHub zips nest everything under one top-level folder.
   const root = singleChildDir(extractDir) ?? extractDir
-  const strategies = fs.readdirSync(root, { withFileTypes: true })
+  const strategies: Strategy[] = []
+  const batEntries = fs.readdirSync(root, { withFileTypes: true })
     .filter((entry) => entry.isFile() && /^general.*\.bat$/i.test(entry.name))
-    .map(({ name }) => {
+  for (const { name } of batEntries) {
+    try {
       const { strategy, warnings } = parseBatContent(fs.readFileSync(path.join(root, name), 'utf8'), name)
-      if (warnings.length > 0) throw new Error(`${name}: ${warnings.join('; ')}`)
+      if (warnings.length > 0) {
+        say(`Skipping ${name}: ${warnings.join('; ')}`)
+        continue
+      }
+      let missingLua = ''
       for (const arg of strategy.args) {
         const lua = /^--lua-init=@<LUA>\/(.+)$/i.exec(arg.replace(/"/g, ''))
         if (lua && !fs.existsSync(path.join(root, 'lua', lua[1]))) {
-          throw new Error(`${name}: missing Lua script ${lua[1]}`)
+          missingLua = lua[1]
+          break
         }
       }
-      return strategy
-    })
-  if (strategies.length === 0) throw new Error('No strategies found in the upstream snapshot')
+      if (missingLua) {
+        say(`Skipping ${name}: missing Lua script ${missingLua}`)
+        continue
+      }
+      strategies.push(strategy)
+    } catch (e) {
+      // One malformed upstream strategy must not abort the whole update.
+      say(`Skipping ${name}: ${e instanceof Error ? e.message : String(e)}`)
+    }
+  }
+  if (strategies.length === 0) throw new Error('No valid strategies found in the upstream snapshot')
   const filesUpdated: string[] = []
 
   // 1. Copy lists, targets, Lua files and fake payloads before installing strategies.
@@ -787,6 +799,18 @@ export async function updateStrategiesFromGithub(
     }
     fs.writeFileSync(dest, JSON.stringify(strategy, null, 2), 'utf8')
     if (!filesUpdated.includes(`strategies/${strategy.id}.json`)) filesUpdated.push(`strategies/${strategy.id}.json`)
+  }
+
+  // Record the upstream data version so the Updates page reflects what is
+  // actually installed (and a later app seed does not revert this update).
+  try {
+    const upstreamVersion = fs.readFileSync(path.join(root, '.service', 'version.txt'), 'utf8').trim()
+    if (RELEASE_VERSION_PATTERN.test(upstreamVersion)) {
+      writeDataZapretVersion(upstreamVersion)
+      say(`Zapret data version: ${upstreamVersion}`)
+    }
+  } catch {
+    /* snapshot has no version file — keep the previous marker */
   }
 
   onProgress?.({ percent: 100, transferred: 0, total: null })

@@ -286,6 +286,9 @@ export default function Updates(): React.JSX.Element {
           .replace('{tag}', r.tag)
           .replace('{dir}', r.backupDir)
       )
+      // Reflect the newly installed data version immediately instead of
+      // keeping the old "update available" banner until a manual re-check.
+      await window.zapret.checkUpdates().then(setInfo).catch(() => undefined)
     }).finally(() => {
       off()
       setProgress(null)
@@ -576,6 +579,7 @@ export default function Updates(): React.JSX.Element {
                     .replace('{tag}', r.tag)
                     .replace('{dir}', r.backupDir)
                 )
+                await window.zapret.checkUpdates().then(setInfo).catch(() => undefined)
               }).finally(() => {
                 off()
                 setProgress(null)

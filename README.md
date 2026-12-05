@@ -29,7 +29,7 @@
 — обход DPI-блокировок Discord / YouTube / Telegram через Zapret 2,
 плюс встроенный MTProto-прокси для Telegram Desktop (мост MTProto → WebSocket, порт `127.0.0.1:1443`).
 
-В комплекте [Flowseal 2.0.0-rc2](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.0-rc2): `winws2.exe` + WinDivert на Windows, `nfqws2` на Linux и 26 общих стратегий с Lua. После обновления заново примените выбранную встроенную стратегию, чтобы перевести уже установленную службу на Zapret 2. Импортированные стратегии Zapret 1 продолжают работать со старым движком.
+В комплекте [Flowseal 2.0.0](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/2.0.0): `winws2.exe` + WinDivert на Windows, `nfqws2` на Linux и 26 общих стратегий с Lua. После обновления заново примените выбранную встроенную стратегию, чтобы перевести уже установленную службу на Zapret 2. Импортированные стратегии Zapret 1 продолжают работать со старым движком.
 
 Стек: **Electron + React + TypeScript + TailwindCSS + zustand**,
 установщик через **electron-builder (NSIS / deb / rpm)**, автообновление приложения через **electron-updater**.
