@@ -105,7 +105,7 @@ export default function Updates(): React.JSX.Element {
         availableVersion: v,
         updateAvailable: true,
         downloaded: false,
-        releasesUrl: prev?.releasesUrl ?? 'https://github.com/AvenCores/zapret-gui-nodejs/releases',
+        releasesUrl: prev?.releasesUrl ?? 'https://github.com/vkbotpython/zapret-gui-nodejs/releases',
         checkedAt: new Date().toISOString()
       }))
     })
@@ -120,7 +120,7 @@ export default function Updates(): React.JSX.Element {
         availableVersion: prev?.availableVersion ?? v,
         updateAvailable: true,
         downloaded: false,
-        releasesUrl: prev?.releasesUrl ?? 'https://github.com/AvenCores/zapret-gui-nodejs/releases',
+        releasesUrl: prev?.releasesUrl ?? 'https://github.com/vkbotpython/zapret-gui-nodejs/releases',
         checkedAt: new Date().toISOString()
       }))
     })
@@ -132,7 +132,7 @@ export default function Updates(): React.JSX.Element {
         availableVersion: v,
         updateAvailable: true,
         downloaded: true,
-        releasesUrl: prev?.releasesUrl ?? 'https://github.com/AvenCores/zapret-gui-nodejs/releases',
+        releasesUrl: prev?.releasesUrl ?? 'https://github.com/vkbotpython/zapret-gui-nodejs/releases',
         checkedAt: new Date().toISOString()
       }))
     })
@@ -147,7 +147,7 @@ export default function Updates(): React.JSX.Element {
           availableVersion: null,
           updateAvailable: false,
           downloaded: false,
-          releasesUrl: prev?.releasesUrl ?? 'https://github.com/AvenCores/zapret-gui-nodejs/releases',
+          releasesUrl: prev?.releasesUrl ?? 'https://github.com/vkbotpython/zapret-gui-nodejs/releases',
           checkedAt
         }
       })

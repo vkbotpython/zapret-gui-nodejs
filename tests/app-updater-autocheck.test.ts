@@ -65,7 +65,7 @@ describe('isMissingUpdateMetadataError', () => {
   it('matches a missing latest-linux.yml (HttpError 404)', () => {
     expect(
       isMissingUpdateMetadataError(
-        'Cannot find latest-linux.yml in the latest release artifacts (https://github.com/AvenCores/zapret-gui-nodejs/releases/download/v1.0.5/latest-linux.yml): HttpError: 404 "method: GET url: https://github.com/AvenCores/zapret-gui-nodejs/releases/download/v1.0.5/latest-linux.yml"'
+        'Cannot find latest-linux.yml in the latest release artifacts (https://github.com/vkbotpython/zapret-gui-nodejs/releases/download/v1.0.5/latest-linux.yml): HttpError: 404 "method: GET url: https://github.com/vkbotpython/zapret-gui-nodejs/releases/download/v1.0.5/latest-linux.yml"'
       )
     ).toBe(true)
   })

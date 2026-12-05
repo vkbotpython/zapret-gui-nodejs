@@ -49,7 +49,7 @@ export const WINDOWS_ONLY_BIN_FILES = [...ENGINE_BIN_FILES, WINWS_EXE] as const
 export const LINUX_ONLY_BIN_FILES = [NFQWS2_BIN, NFQWS_BIN] as const
 export const ENGINE_VERSION_FILE = 'engine-version.txt'
 
-export const APP_OWNER = 'AvenCores'
+export const APP_OWNER = 'vkbotpython'
 export const APP_REPO = 'zapret-gui-nodejs'
 
 export const URLS = {

@@ -4,7 +4,7 @@ import { isAllowedExternalUrl, isAllowedTgProxyLink, isAllowedNavigationTarget }
 
 describe('isAllowedExternalUrl', () => {
   it('allows http/https links used by the app', () => {
-    expect(isAllowedExternalUrl('https://github.com/AvenCores/zapret-gui-nodejs/releases')).toBe(true)
+    expect(isAllowedExternalUrl('https://github.com/vkbotpython/zapret-gui-nodejs/releases')).toBe(true)
     expect(isAllowedExternalUrl('http://127.0.0.1:5174/')).toBe(true)
     expect(isAllowedExternalUrl('https://www.youtube.com/')).toBe(true)
   })

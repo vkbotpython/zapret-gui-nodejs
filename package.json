@@ -4,15 +4,15 @@
   "description": "Desktop GUI for zapret DPI bypass (Discord / YouTube / Telegram) — Electron + React + TypeScript",
   "author": {
     "name": "avencores",
-    "url": "https://github.com/AvenCores"
+    "url": "https://github.com/vkbotpython"
   },
-  "homepage": "https://github.com/AvenCores/zapret-gui-nodejs",
+  "homepage": "https://github.com/vkbotpython/zapret-gui-nodejs",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/AvenCores/zapret-gui-nodejs.git"
+    "url": "git+https://github.com/vkbotpython/zapret-gui-nodejs.git"
   },
   "bugs": {
-    "url": "https://github.com/AvenCores/zapret-gui-nodejs/issues"
+    "url": "https://github.com/vkbotpython/zapret-gui-nodejs/issues"
   },
   "desktopName": "com.zapret.gui",
   "license": "GPL-3.0-only",
