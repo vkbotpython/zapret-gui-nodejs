@@ -237,7 +237,7 @@ export function getTrayLabels(locale: Locale, status: ZapretStatus, platform: 'w
     ipsetNone: t('settings.ipsetNone'),
     ipsetLoaded: t('settings.ipsetLoaded'),
     ipsetAny: t('settings.ipsetAny'),
-    autoLaunch: t('settings.autoLaunch'),
+    autoLaunch: platform === 'linux' ? t('settings.autoLaunchLinux') : t('settings.autoLaunch'),
     minimizeToTray: t('settings.tray'),
     startMinimized: t('settings.startMinimized'),
     relaunchAdmin: platform === 'linux' ? t('tray.grantRoot') : t('dashboard.relaunchAdmin'),
